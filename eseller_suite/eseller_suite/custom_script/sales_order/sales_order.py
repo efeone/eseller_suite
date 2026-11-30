@@ -363,6 +363,15 @@ class SalesOrderOverride(SalesOrder):
 			if fc_exception_tag:
 				if frappe.db.exists('Tag Link', { 'document_type':self.doctype, 'document_name': self.name, 'tag': fc_exception_tag}):
 					self.has_multi_company_exception = 1
+					# add_tag writes the tag straight to the database, while this flag only
+					# gets there if the save or submit that set it runs to the end. A submit
+					# that fails its own validation afterwards leaves the order tagged but the
+					# flag unset, and the split menu item, which reads the flag, never appears.
+					# Persist it next to the tag so the two cannot drift apart.
+					if frappe.db.exists(self.doctype, self.name):
+						frappe.db.set_value(
+							self.doctype, self.name, 'has_multi_company_exception', 1, update_modified=False
+						)
 
 	def set_internal_amazon_order_id(self):
 		'''
@@ -494,16 +503,88 @@ def make_sales_invoice(source_name, target_doc=None, ignore_permissions=False):
 
 	return doclist
 
+def get_provisional_grand_total(so_doc):
+	'''
+		Grand total an unsaved order would land on, used to decide whether its charges can
+		be booked on the order at all. Item amounts are recomputed from qty and rate
+		because a row carried over from the source order still holds the source quantity.
+	'''
+	total = sum(flt(row.qty) * flt(row.rate) for row in so_doc.items)
+	total_taxes_and_charges = sum(flt(row.tax_amount) for row in so_doc.taxes)
+
+	return total + total_taxes_and_charges - flt(so_doc.discount_amount)
+
+def cancel_adjustment_jvs(amazon_order_id):
+	'''
+		Cancel the adjustment entries standing against an Amazon order, so the order can be
+		re-booked without double counting the charges they hold.
+	'''
+	cancelled = []
+
+	for name in frappe.db.get_all(
+		"Journal Entry", {"amazon_order_id": amazon_order_id, "docstatus": 1}, pluck="name"
+	):
+		frappe.get_doc("Journal Entry", name).cancel()
+		cancelled.append(name)
+
+	return cancelled
+
+def make_adjustment_jv(so_doc, tax_rows):
+	'''
+		Book charges that were kept off an order as a Journal Entry: each charge debited to
+		its own account, the total credited to the customer.
+	'''
+	journal_entry_series = frappe.db.get_single_value("eSeller Settings", "journal_entry_series")
+	if not journal_entry_series:
+		frappe.throw(_("Please set Journal Entry Series in eSeller Settings"))
+
+	jv_doc = frappe.new_doc("Journal Entry")
+	jv_doc.voucher_type = "Journal Entry"
+	jv_doc.naming_series = journal_entry_series
+	jv_doc.company = so_doc.company
+	jv_doc.posting_date = so_doc.transaction_date
+	jv_doc.user_remark = _("Adjustment Entry for {0}").format(so_doc.name)
+	jv_doc.amazon_order_id = so_doc.amazon_order_id
+
+	total_tax_amount = 0
+
+	for row in tax_rows:
+		tax_amount = abs(flt(row.tax_amount))
+		total_tax_amount += tax_amount
+		jv_row = jv_doc.append("accounts")
+		jv_row.account = row.account_head
+		jv_row.debit = tax_amount
+		jv_row.debit_in_account_currency = tax_amount
+		jv_row.user_remark = row.description
+		jv_row.amazon_order_id = so_doc.amazon_order_id
+
+	jv_row = jv_doc.append("accounts")
+	jv_row.credit = total_tax_amount
+	jv_row.credit_in_account_currency = total_tax_amount
+	jv_row.user_remark = _("Adjustment Entry for -ve Order Value")
+	jv_row.amazon_order_id = so_doc.amazon_order_id
+	jv_row.party_type = "Customer"
+	jv_row.party = so_doc.customer
+	jv_row.account = frappe.db.get_value("Company", so_doc.company, "default_receivable_account")
+
+	jv_doc.flags.ignore_mandatory = True
+	jv_doc.save(ignore_permissions=True)
+	jv_doc.submit()
+
+	return jv_doc.name
+
 @frappe.whitelist()
 def split_so_based_on_company(sales_order):
 	'''
 		Splits the sales order based on company in case of FC orders with multiple companies in shipment logs
 	'''
-	split_item_with_taxes(sales_order)
-	if not frappe.db.exists("Sales Order", sales_order):
+	# The rebuilt order is only ever read to plan the split, and the source order is
+	# deleted at the end, so it is never written back. Saving it would also fail outright
+	# whenever the charges outweigh the goods, which is exactly the case this split has to
+	# survive to reach the Journal Entry treatment below.
+	so_doc = split_item_with_taxes(sales_order, save=False)
+	if not so_doc:
 		return
-
-	so_doc = frappe.get_doc("Sales Order", sales_order)
 
 	companies = frappe.db.get_all(
 		'AFN Order Shipment Log',
@@ -518,14 +599,18 @@ def split_so_based_on_company(sales_order):
 	all_shipment_logs = frappe.db.get_all(
 		'AFN Order Shipment Log',
 		filters={'amazon_order_id': so_doc.amazon_order_id, 'has_exceptions': 0},
-		fields=['fc_code', 'item_code', 'warehouse', 'company', 'qty']
+		fields=['fc_code', 'item_code', 'amazon_order_item_id', 'warehouse', 'company', 'qty']
 	)
 
-	# item_code -> list of {warehouse, fc_code, company, remaining_qty}
-	# Keyed by (company, warehouse) so slots from different companies never merge.
+	# amazon_order_item_id -> list of {warehouse, fc_code, company, remaining_qty}
+	# Keyed by the order item and not the item code: an order can carry the same SKU on
+	# several order items, and Amazon fulfils each of them from its own set of FCs. Pooling
+	# them by item code hands a shipment to whichever order item is read first, which books
+	# the units, and the fees that travel with them, against the wrong company.
+	# Within an order item, slots are keyed by (company, warehouse) so companies never merge.
 	log_consumption = {}
 	for log in all_shipment_logs:
-		item_map = log_consumption.setdefault(log.item_code, {})
+		item_map = log_consumption.setdefault(log.amazon_order_item_id, {})
 		key = (log.company, log.warehouse)
 		if key in item_map:
 			item_map[key]["remaining_qty"] += log.qty
@@ -537,20 +622,20 @@ def split_so_based_on_company(sales_order):
 				"remaining_qty": log.qty
 			}
 	log_consumption = {
-		item_code: list(slot_map.values())
-		for item_code, slot_map in log_consumption.items()
+		order_item_id: list(slot_map.values())
+		for order_item_id, slot_map in log_consumption.items()
 	}
 
 	# --- Allocation planning pass: runs ONCE across all companies ---
 	allocations = {company: {"items": [], "discount": 0, "warehouse": None} for company in companies}
 
 	for item in so_doc.items:
-		item_code = item.item_code
-		if item_code not in log_consumption:
+		order_item_id = item.amazon_order_item_id
+		if order_item_id not in log_consumption:
 			continue
 
 		remaining_item_qty = item.qty
-		slots = log_consumption[item_code]
+		slots = log_consumption[order_item_id]
 
 		# Priority: if some slot (any company) has remaining_qty exactly equal
 		# to this row's qty, allocate the whole row there before falling back
@@ -590,6 +675,8 @@ def split_so_based_on_company(sales_order):
 
 	# --- Build & insert one Sales Order per company from the plan ---
 	so_list = []
+	jv_list = []
+	adjustments = []
 	for company in companies:
 		alloc = allocations[company]
 		if not alloc["items"]:
@@ -617,23 +704,47 @@ def split_so_based_on_company(sales_order):
 		new_so_doc.ignore_fc_changes = 1
 		new_so_doc.is_split_order = 1
 		new_so_doc.handle_company_changes()
+
+		# A company whose charges outweigh its goods cannot be booked as an order: ERPNext
+		# refuses a negative grand total. Give it the same treatment a negative order gets
+		# on sync, which is to keep the order at its goods value and move the charges that
+		# take it below zero out into a Journal Entry.
+		adjustment_rows = []
+		if get_provisional_grand_total(new_so_doc) < 0:
+			adjustment_rows = [row for row in new_so_doc.taxes if flt(row.tax_amount) < 0]
+			new_so_doc.set("taxes", [row for row in new_so_doc.taxes if flt(row.tax_amount) >= 0])
+			new_so_doc.disable_rounded_total = 1
+
 		new_so_doc.insert(ignore_permissions=True)
 		new_so_doc.submit()
 		so_list.append(new_so_doc.name)
 
+		if adjustment_rows:
+			adjustments.append((new_so_doc, adjustment_rows))
+
+	if adjustments:
+		# The failed sync booked one adjustment entry against the whole order. Each company
+		# books its own now, so that order level entry has to go first, before the
+		# replacements are created under the same Amazon order id.
+		cancel_adjustment_jvs(so_doc.amazon_order_id)
+		for split_so_doc, tax_rows in adjustments:
+			jv_list.append(make_adjustment_jv(split_so_doc, tax_rows))
+
 	frappe.db.delete("Sales Order", sales_order)
 	frappe.db.delete("Amazon Failed Sync Record", {"amazon_order_id": so_doc.amazon_order_id})
-	frappe.msgprint(
-		_("Sales Order has been split into : {0}".format(", ".join(so_list))),
-		alert=1,
-		indicator="green"
-	)
+	message = _("Sales Order has been split into : {0}").format(", ".join(so_list))
+	if jv_list:
+		message += "<br>" + _("Charges booked as Journal Entry : {0}").format(", ".join(jv_list))
+	frappe.msgprint(message, alert=1, indicator="green")
 	return so_list
 
 @frappe.whitelist()
-def split_item_with_taxes(sales_order):
+def split_item_with_taxes(sales_order, save=True):
 	'''
 		Splits the sales order based on item with taxes in case of FC orders with multiple companies in shipment logs
+
+		Returns the rebuilt document. Pass save=False to get it back without writing it,
+		for a caller that only reads it to plan a split.
 	'''
 	if frappe.db.exists("Sales Order", sales_order):
 		so_doc = frappe.get_doc("Sales Order", sales_order)
@@ -690,4 +801,7 @@ def split_item_with_taxes(sales_order):
 			if tds:
 				so_doc.append("taxes", tds)
 
-		so_doc.save()
+		if save:
+			so_doc.save()
+
+		return so_doc
