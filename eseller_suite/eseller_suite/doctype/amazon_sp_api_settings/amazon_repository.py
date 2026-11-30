@@ -224,7 +224,25 @@ class AmazonRepository:
 			order_item_id = ""
 			for shipment_event in shipment_event_list:
 				if shipment_event:
-					for shipment_item in shipment_event.get("ShipmentItemList", []):
+					shipment_items = shipment_event.get("ShipmentItemList", [])
+
+					# A ShipmentEvent is one dispatch out of one fulfilment centre, so every
+					# line inside it belongs to the same AFN Order Shipment Log group. Give
+					# each order item in the event a single shipment log id covering the whole
+					# quantity the event shipped, otherwise one real shipment is shattered into
+					# a row per line and the per company split has to guess which units, and
+					# which fees, belong to which fulfilment centre.
+					event_qty = {}
+					for shipment_item in shipment_items:
+						event_order_item_id = shipment_item.get("OrderItemId", "")
+						event_qty[event_order_item_id] = event_qty.get(event_order_item_id, 0) + (
+							shipment_item.get("QuantityShipped") or 0
+						)
+
+					event_log_ids = {}
+					event_shipment_details = {}
+
+					for shipment_item in shipment_items:
 						promotion_list = shipment_item.get("PromotionList", [])
 						seller_sku = shipment_item.get("SellerSKU")
 						order_item_id = shipment_item.get("OrderItemId", "")
@@ -236,7 +254,11 @@ class AmazonRepository:
 						if tds_list:
 							tdss = tds_list[0].get("TaxesWithheld", [])
 
-						shipment_log_id = '{0}-{1}-{2}'.format(seller_sku, qty, generate_random_string(4))
+						if order_item_id not in event_log_ids:
+							event_log_ids[order_item_id] = '{0}-{1}-{2}'.format(
+								seller_sku, event_qty[order_item_id], generate_random_string(4)
+							)
+						shipment_log_id = event_log_ids[order_item_id]
 
 						for charge in charges:
 							charge_type = charge.get("ChargeType")
@@ -304,13 +326,20 @@ class AmazonRepository:
 							promotion_discount += float(amount)
 							item_promotion_discount += float(amount)
 
-						charges_and_fees.get("item_shipment_details").append({
-							"seller_sku": seller_sku,
-							"amazon_order_item_id": order_item_id,
-							"qty": qty,
-							"shipment_log_id": shipment_log_id,
-							"promotion_discount": abs(item_promotion_discount),
-						})
+						detail = event_shipment_details.get(order_item_id)
+						if not detail:
+							detail = {
+								"seller_sku": seller_sku,
+								"amazon_order_item_id": order_item_id,
+								"qty": 0,
+								"shipment_log_id": shipment_log_id,
+								"promotion_discount": 0,
+							}
+							event_shipment_details[order_item_id] = detail
+							charges_and_fees.get("item_shipment_details").append(detail)
+
+						detail["qty"] += qty
+						detail["promotion_discount"] += abs(item_promotion_discount)
 
 			charges_and_fees["principal_amounts"] = principal_amounts
 			charges_and_fees["additional_discount"] = promotion_discount
