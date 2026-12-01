@@ -147,7 +147,10 @@ class AmazonPaymentEntry(Document):
 			if self._sync_sales_order_flag(row, so_map):
 				has_changes = True
 
-			if row.ready_to_process:
+			if self._ignore_zero_total(row):
+				has_changes = True
+
+			if row.ready_to_process or not flt(row.total):
 				continue
 
 			processed += 1
@@ -192,6 +195,14 @@ class AmazonPaymentEntry(Document):
 				row.ignore_transaction = 1
 			return True
 		return False
+
+	def _ignore_zero_total(self, row):
+		'''A zero-value transaction has nothing to post -- ignore it instead of processing'''
+		if flt(row.total) or row.ignore_transaction:
+			return False
+		row.ignore_transaction = 1
+		row.ready_to_process = 0
+		return True
 
 	def _process_primary_transaction(self, row, invoice_map, return_invoice_map, service_type_map):
 		'''Mutually exclusive: invoice-linked transactions, unavailable balance, or service fees'''
@@ -244,10 +255,6 @@ class AmazonPaymentEntry(Document):
 				row.default_receivable_account = return_invoice_details.get('debit_to')
 				has_changes = True
 		elif self.remaining_refunds_have_no_returns:
-			row.ready_to_process = 1
-			has_changes = True
-
-		if row.transaction_type == 'Refund' and float(row.total) == 0:
 			row.ready_to_process = 1
 			has_changes = True
 
