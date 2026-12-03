@@ -16,7 +16,6 @@
   "default_receivable_account",
   "fetch_customizations_section",
   "remaining_refunds_have_no_returns",
-  "consider_so_only",
   "payment_details_section",
   "payment_details",
   "amended_from"
@@ -116,12 +115,6 @@
    "fieldname": "reset_progress",
    "fieldtype": "Button",
    "label": "Reset Progress"
-  },
-  {
-   "default": "1",
-   "fieldname": "consider_so_only",
-   "fieldtype": "Check",
-   "label": "Consider SO Only"
   }
  ],
  "grid_page_length": 50,
@@ -133,7 +126,7 @@
    "link_fieldname": "cheque_no"
   }
  ],
- "modified": "2026-07-08 11:22:18.530288",
+ "modified": "2026-12-03 10:00:00.000000",
  "modified_by": "Administrator",
  "module": "eSeller Suite",
  "name": "Amazon Payment Entry",

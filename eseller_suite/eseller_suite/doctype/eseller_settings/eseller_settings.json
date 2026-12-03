@@ -17,6 +17,7 @@
   "parent_warehouses",
   "amazon_payment_entry_configs_tab",
   "max_invoice_count",
+  "use_chunked_order_fetch",
   "opening_date",
   "column_break_dcwj",
   "default_mode_of_payment",
@@ -93,7 +94,7 @@
   },
   {
    "default": "25",
-   "description": "Maximum count of Sales Invoices that will fetch from Payment",
+   "description": "No longer used by the Amazon Payment Entry order sync, which now works through every pending order in one run.",
    "fieldname": "max_invoice_count",
    "fieldtype": "Int",
    "label": "Max Invoice Count",
@@ -227,13 +228,20 @@
    "fieldname": "journal_entry_series",
    "fieldtype": "Select",
    "label": "Journal Entry Series"
+  },
+  {
+   "default": "0",
+   "description": "Fetch missing Amazon orders in chunks of 50 using getOrders instead of one getOrder per order. Leave off until the chunked path has been verified on this marketplace; any order the chunk does not return still falls back to a single getOrder.",
+   "fieldname": "use_chunked_order_fetch",
+   "fieldtype": "Check",
+   "label": "Use Chunked Order Fetch"
   }
  ],
  "hide_toolbar": 1,
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-11-24 12:42:47.159812",
+ "modified": "2026-12-03 10:00:00.000000",
  "modified_by": "Administrator",
  "module": "eSeller Suite",
  "name": "eSeller Settings",
