@@ -13,6 +13,7 @@ from eseller_suite.eseller_suite.doctype.amazon_payment_entry.amazon_payment_ent
 	orders_awaiting_afn_log,
 	resolve_invoice_from_candidates,
 	sales_order_docstatus_map,
+	reconcilable_order_ids,
 )
 
 
@@ -452,3 +453,85 @@ class TestSyncJobRecovery(FrappeTestCase):
 		set_value.assert_called_once_with(
 			'Amazon Payment Entry', 'AMZN-PAY-TEST', 'in_progress', 0, update_modified=False
 		)
+
+
+class TestReconcileButtonAgreesWithTheReason(FrappeTestCase):
+	"""Telling an operator to use a button that is not on screen is worse than
+	saying nothing. The message and the button come from one classifier, and
+	this is the test that keeps them that way.
+	"""
+
+	def _state(self, submitted=0, draft=0, returns=0, so_docstatus=1):
+		return (
+			{'ORDER-1': so_docstatus},
+			{'ORDER-1': {'submitted': submitted, 'draft': draft, 'returns': returns}},
+		)
+
+	def _check(self, row, so_state, si_state):
+		reasons = build_pending_reasons([row])
+		message = reasons[row.name][0]
+		with patch(
+			'eseller_suite.eseller_suite.doctype.amazon_payment_entry'
+			'.amazon_payment_entry.sales_order_docstatus_map', return_value=so_state
+		), patch(
+			'eseller_suite.eseller_suite.doctype.amazon_payment_entry'
+			'.amazon_payment_entry._sales_invoice_state', return_value=si_state
+		), patch(
+			'eseller_suite.eseller_suite.doctype.amazon_payment_entry'
+			'.amazon_payment_entry.orders_awaiting_afn_log', return_value={}
+		):
+			offered = reconcilable_order_ids([row])
+		return message, offered
+
+	def _patched(self, row, so_state, si_state):
+		mod = ('eseller_suite.eseller_suite.doctype.amazon_payment_entry'
+		       '.amazon_payment_entry.')
+		with patch(mod + 'sales_order_docstatus_map', return_value=so_state), patch(
+			mod + '_sales_invoice_state', return_value=si_state
+		), patch(mod + 'orders_awaiting_afn_log', return_value={}), patch(
+			mod + '_invoice_errors_by_order', return_value={}
+		):
+			message = build_pending_reasons([row])[row.name][0]
+			offered = reconcilable_order_ids([row])
+		return message, offered
+
+	def test_every_reason_naming_the_button_also_offers_it(self):
+		cases = [
+			('two submitted invoices', make_row(order_id='ORDER-1'), self._state(submitted=2)),
+			('ambiguous returns', make_row(order_id='ORDER-1', transaction_type='Refund'),
+			 self._state(submitted=1, returns=2)),
+			('unmatched single invoice', make_row(order_id='ORDER-1'), self._state(submitted=1)),
+			('draft invoice', make_row(order_id='ORDER-1'), self._state(draft=1)),
+			('no sales order', make_row(order_id='ORDER-1'), self._state(so_docstatus=None)),
+			('refund with no return', make_row(order_id='ORDER-1', transaction_type='Refund'),
+			 self._state(submitted=1)),
+			('unhandled type', make_row(order_id='ORDER-1', transaction_type='Chargeback'),
+			 self._state(submitted=1)),
+		]
+		for label, row, (so_state, si_state) in cases:
+			with self.subTest(label):
+				so_state = {k: v for k, v in so_state.items() if v is not None}
+				message, offered = self._patched(row, so_state, si_state)
+				names_button = 'Reconcile Invoices' in message
+				self.assertEqual(
+					names_button, bool(offered),
+					f'{label}: message={message!r} offered={offered!r}',
+				)
+
+	def test_unhandled_transaction_type_is_named_not_blamed_on_the_amount(self):
+		row = make_row(order_id='ORDER-1', transaction_type='Chargeback')
+		so_state, si_state = self._state(submitted=1)
+		message, offered = self._patched(row, so_state, si_state)
+
+		self.assertIn('Chargeback', message)
+		self.assertIn('no processing rule', message)
+		self.assertEqual(offered, [])
+
+	def test_afn_blocked_order_is_never_offered_for_reconciliation(self):
+		row = make_row(order_id='ORDER-1')
+		mod = ('eseller_suite.eseller_suite.doctype.amazon_payment_entry'
+		       '.amazon_payment_entry.')
+		with patch(mod + 'orders_awaiting_afn_log', return_value={'ORDER-1': 'waiting'}), patch(
+			mod + 'sales_order_docstatus_map', return_value={'ORDER-1': 1}
+		), patch(mod + '_sales_invoice_state', return_value={'ORDER-1': {'submitted': 2, 'draft': 0, 'returns': 0}}):
+			self.assertEqual(reconcilable_order_ids([row]), [])
