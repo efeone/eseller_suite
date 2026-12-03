@@ -24,7 +24,9 @@
   "company",
   "default_receivable_account",
   "amazon_service_type",
-  "amazon_expense_account"
+  "amazon_expense_account",
+  "status_reason",
+  "last_sync_error"
  ],
  "fields": [
   {
@@ -168,12 +170,28 @@
    "label": "Default Receivable Account",
    "options": "Account",
    "read_only": 1
+  },
+  {
+   "fieldname": "status_reason",
+   "fieldtype": "Small Text",
+   "label": "Status Reason",
+   "read_only": 1,
+   "no_copy": 1,
+   "description": "Why this row is not ready to process. Set by the order sync."
+  },
+  {
+   "fieldname": "last_sync_error",
+   "fieldtype": "Small Text",
+   "label": "Last Sync Error",
+   "read_only": 1,
+   "no_copy": 1,
+   "description": "Error returned the last time this order was fetched from Amazon."
   }
  ],
  "index_web_pages_for_search": 1,
  "istable": 1,
  "links": [],
- "modified": "2026-08-17 12:36:10.759603",
+ "modified": "2026-12-03 10:00:00.000000",
  "modified_by": "Administrator",
  "module": "eSeller Suite",
  "name": "Amazon Payment Entry Item",

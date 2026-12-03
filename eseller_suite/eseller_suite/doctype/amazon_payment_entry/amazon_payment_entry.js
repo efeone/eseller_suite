@@ -53,13 +53,43 @@ function handle_realtime_updates(frm) {
 			frm.reload_doc();
 		}
 	});
-	frappe.realtime.on("get_missing_sales_orders", (data) => {
+	frappe.realtime.on("amazon_order_sync", (data) => {
 		frappe.hide_msgprint(true);
-		frappe.show_progress('Syncing Sales Order..', data.progress, data.total, __("Fetching {0} of {1} invoices", [data.progress, data.total]), true);
-		if (data.progress === data.total) {
-			frm.reload_doc();
-		}
+		frappe.show_progress('Syncing Sales Orders..', data.progress, data.total, __("Fetching order {0} of {1}", [data.progress, data.total]));
 	});
+	frappe.realtime.on("amazon_order_sync_complete", (summary) => {
+		frappe.hide_progress();
+		show_sync_summary(summary);
+		frm.reload_doc();
+	});
+}
+
+function show_sync_summary(summary) {
+	const fetch_errors = Object.keys(summary?.fetch_errors || {}).length;
+	const invoice_errors = Object.keys(summary?.invoice_errors || {}).length;
+	const blocked = Object.keys(summary?.blocked || {}).length;
+
+	let message = __("Fetched {0} order(s) in {1} pass(es).", [
+		summary?.orders_fetched || 0,
+		summary?.passes || 0,
+	]);
+	if (blocked) {
+		message += " " + __("{0} order(s) are waiting on an AFN shipment log.", [blocked]);
+	}
+	if (fetch_errors || invoice_errors) {
+		message += " " + __("{0} order(s) and {1} invoice(s) failed - see Status Reason on the rows.", [
+			fetch_errors,
+			invoice_errors,
+		]);
+	}
+
+	frappe.show_alert(
+		{
+			message: message,
+			indicator: fetch_errors || invoice_errors ? "orange" : "green",
+		},
+		10
+	);
 }
 
 function handle_custom_buttons(frm) {
@@ -68,8 +98,8 @@ function handle_custom_buttons(frm) {
 			fetch_invoice_details(frm);
 		}, 'Fetch');
 
-		frm.add_custom_button('Missing Sales Orders', async () => {
-			await get_missing_sales_orders(frm);
+		frm.add_custom_button('Missing Sales Orders', () => {
+			get_missing_sales_orders(frm);
 		}, 'Fetch');
 
 		// Button for debug purposes only for System Manager
@@ -79,14 +109,13 @@ function handle_custom_buttons(frm) {
 			}, 'Fetch');
 		}
 
-		let order_ids = get_pending_order_ids(frm);
-
-		if (order_ids.length) {
-			frm.add_custom_button(__("Reconcile Invoices"), () => {
-				show_payment_reconciliation_dialog(frm);
-			});
-		}
-
+		get_ambiguous_order_ids(frm).then((order_ids) => {
+			if (order_ids.length) {
+				frm.add_custom_button(__("Reconcile Invoices"), () => {
+					show_payment_reconciliation_dialog(frm, order_ids);
+				});
+			}
+		});
 	}
 }
 
@@ -107,119 +136,31 @@ function fetch_invoice_details(frm) {
 }
 
 /**
- * Function to continuously fetch missing sales orders
- * until all eligible order IDs are synced.
+ * Queues the whole order sync as one background job.
+ *
+ * This used to be a browser-side do/while that re-read the first N pending rows
+ * on every iteration and set `has_more_orders = true` unconditionally, so it
+ * only ever exited when nothing was pending. Any permanently stuck row made it
+ * loop forever against the Amazon API.
  */
-async function get_missing_sales_orders(frm) {
-	let has_more_orders = true;
-
-	const records = await frappe.db.get_list("Amazon SP API Settings", {
-		fields: ["name"],
-		filters: { is_active: 1 },
-	});
-
-	const amz_setting_name = records.at(-1)?.name;
-
-	if (!amz_setting_name) {
-		frappe.msgprint("No active Amazon SP API Settings found.");
-		return;
-	}
-
-	do {
-		await frm.reload_doc();
-
-		let amazon_order_ids = [];
-		let count = 0;
-
-		const max_invoice_count = await frappe.db.get_single_value(
-			"eSeller Settings",
-			"max_invoice_count"
-		);
-
-		for (const row of frm.doc.payment_details) {
-			if (
-				row.order_id &&
-				row.ready_to_process == 0 &&
-				row.ignore_transaction == 0 &&
-				row.order_id.trim() !== "" &&
-				(frm.doc.consider_so_only ? row.has_sales_order == 0 : true) &&
-				count < max_invoice_count &&
-				!amazon_order_ids.includes(row.order_id.trim())
-			) {
-				amazon_order_ids.push(row.order_id.trim());
-				count++;
-			}
-		}
-
-		// Stop if no more orders
-		if (amazon_order_ids.length === 0) {
-			break;
-		}
-
-		// Process current batch
-		for (let i = 0; i < amazon_order_ids.length; i++) {
-			frappe.show_progress(
-				"Syncing Sales Order..",
-				i + 1,
-				amazon_order_ids.length,
-				__("Fetching {0} of {1} invoices", [
-					i + 1,
-					amazon_order_ids.length,
-				])
+function get_missing_sales_orders(frm) {
+	frm.call({
+		method: "sync_orders",
+		doc: frm.doc,
+		freeze: true,
+		freeze_message: __("Queueing order sync..."),
+		callback: () => {
+			frappe.show_alert(
+				{
+					message: __("Order sync started. You can leave this page; progress is shown here."),
+					indicator: "blue",
+				},
+				7
 			);
-
-			try {
-				await frappe.call({
-					method:
-						"eseller_suite.eseller_suite.doctype.amazon_sp_api_settings.amazon_repository.get_order",
-					args: {
-						amz_setting_name: amz_setting_name,
-						amazon_order_ids: amazon_order_ids[i],
-						run_si_submit_job: 0,
-					},
-					freeze: true,
-					freeze_message: __("Syncing Sales Order.."),
-				});
-			} catch (err) {
-				console.error("Error fetching order:", err);
-			}
-		}
-
-		// Run SI submit job after processing the batch
-		await frm.call({
-			method: "submit_invoices_in_background",
-			doc: frm.doc,
-			freeze: true,
-			freeze_message: __("Fetching Invoice Details..."),
-		});
-
-		// Fetch invoice details after batch
-		await frm.call({
-			method: "fetch_invoice_details",
-			doc: frm.doc,
-			freeze: true,
-			freeze_message: __("Fetching Invoice Details..."),
-		});
-
-		await frm.reload_doc();
-
-		// Repeat without checking conditions
-		has_more_orders = true;
-		// Repeat only if consider_so_only is enabled
-		// has_more_orders = frm.doc.consider_so_only ? true : false;
-
-	} while (has_more_orders);
-
-	frappe.hide_progress();
-
-	frappe.show_alert({
-		message: __("Sales order syncing completed"),
-		indicator: "green",
+			frm.reload_doc();
+		},
 	});
-
-	await frm.reload_doc();
 }
-
 
 /**
  * function to uncheck ready to process checks in all the lines in the table
@@ -257,20 +198,34 @@ function set_introduction_texts(frm) {
 			frm.set_intro('Amazon Payment Entry is ready to submit', 'green');
 		}
 		else {
-			frm.set_intro(
-				__('Please process all missing orders ({0} out of {1} remaining) before submitting.',
-					[remaining_count, total_count]),
-				'red'
-			);
+			let intro = __('Please process all missing orders ({0} out of {1} remaining) before submitting.',
+				[remaining_count, total_count]);
+
+			let top_reason = get_top_status_reason(remaining_rows);
+			if (top_reason) {
+				intro += " " + __('Most common reason: {0}', [top_reason]);
+			}
+
+			frm.set_intro(intro, 'red');
 			frm.disable_save();
 		}
 	}
 }
 
-function show_payment_reconciliation_dialog(frm) {
-	let order_ids = get_pending_order_ids(frm);
+function get_top_status_reason(rows) {
+	let counts = {};
+	for (const row of rows) {
+		if (row.status_reason) {
+			counts[row.status_reason] = (counts[row.status_reason] || 0) + 1;
+		}
+	}
 
-	if (!order_ids.length) {
+	let ranked = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+	return ranked.length ? `${ranked[0][0]} (${ranked[0][1]})` : "";
+}
+
+function show_payment_reconciliation_dialog(frm, order_ids) {
+	if (!order_ids || !order_ids.length) {
 		frappe.msgprint(__("No payment rows pending reconciliation."));
 		return;
 	}
@@ -314,12 +269,52 @@ function get_pending_order_ids(frm) {
 		...new Set(
 			(frm.doc.payment_details || [])
 				.filter(row =>
-					cint(row.ready_to_process) === 0
+					cint(row.ready_to_process) === 0 &&
+					cint(row.ignore_transaction) === 0 &&
+					row.order_id &&
+					row.order_id.trim() !== "" &&
+					row.order_id.trim() !== "---"
 				)
-				.map(row => row.order_id)
-				.filter(Boolean)
+				.map(row => row.order_id.trim())
 		)
 	];
+}
+
+/**
+ * Reconciliation is a human decision about WHICH invoice a payment belongs to,
+ * so it is only offered for orders that actually have more than one submitted
+ * invoice. Offering it for every pending order buried those few among thousands.
+ */
+async function get_ambiguous_order_ids(frm) {
+	let pending = get_pending_order_ids(frm);
+
+	if (!pending.length) {
+		return [];
+	}
+
+	let invoices = await frappe.db.get_list("Sales Invoice", {
+		filters: {
+			docstatus: 1,
+			is_return: 0,
+			amazon_order_id: ["in", pending],
+		},
+		fields: ["amazon_order_id"],
+		limit: 0,
+	});
+
+	let counts = {};
+	for (const invoice of invoices) {
+		counts[invoice.amazon_order_id] = (counts[invoice.amazon_order_id] || 0) + 1;
+	}
+
+	return pending.filter((order_id) => counts[order_id] > 1);
+}
+
+function is_return_row(row) {
+	return (
+		["Fulfillment Fee Refund", "Refund"].includes(row.transaction_type) ||
+		row.product_details === "Weight Handling Fees Reversal"
+	);
 }
 
 function get_reconciled_invoice_ids(frm) {
@@ -346,7 +341,8 @@ async function render_reconciliation_ui(frm, dialog, amazon_order_id) {
 
 	let payment_rows = (frm.doc.payment_details || []).filter(row =>
 		row.order_id === amazon_order_id &&
-		cint(row.ready_to_process) === 0
+		cint(row.ready_to_process) === 0 &&
+		cint(row.ignore_transaction) === 0
 	);
 
 	/*
@@ -366,6 +362,7 @@ async function render_reconciliation_ui(frm, dialog, amazon_order_id) {
 		{
 			filters: {
 				docstatus: 1,
+				is_return: 0,
 				amazon_order_id: amazon_order_id
 			},
 			fields: [
@@ -879,43 +876,67 @@ function reconcile_selected_rows(frm, dialog) {
 }
 
 function complete_reconciliation(frm, dialog, selected_payment_indexes, invoice) {
+	/*
+		A refund row is settled by a RETURN invoice, so pointing it at the
+		original invoice would reconcile it against the wrong document. The
+		dialog only lists non-return invoices, so those rows are refused here.
+	*/
+	let refund_rows = selected_payment_indexes.filter(index =>
+		is_return_row(dialog._payment_rows[index])
+	);
+
+	if (refund_rows.length) {
+		frappe.msgprint({
+			title: __("Cannot Reconcile Refund Rows"),
+			indicator: "red",
+			message: __(
+				"{0} of the selected row(s) are refunds and need a return invoice, not this one. Deselect them and reconcile the remaining rows.",
+				[refund_rows.length]
+			),
+		});
+		return;
+	}
+
 	selected_payment_indexes.forEach(index => {
 		let row = dialog._payment_rows[index];
 		frappe.model.set_value(row.doctype, row.name, "sales_invoice", invoice.name);
 		frappe.model.set_value(row.doctype, row.name, "customer", invoice.customer);
 		frappe.model.set_value(row.doctype, row.name, "company", invoice.company);
 		frappe.model.set_value(row.doctype, row.name, "default_receivable_account", invoice.debit_to);
+		frappe.model.set_value(row.doctype, row.name, "status_reason", "");
 		frappe.model.set_value(row.doctype, row.name, "ready_to_process", 1);
 	});
 
 	frm.dirty();
 	frm.refresh_field("payment_details");
 
-	frm.save().then(() => {
-		frappe.show_alert({
-			message: __(
-				"Successfully reconciled {0} payment row(s) with {1}.", [selected_payment_indexes.length, invoice.name]
-			),
-			indicator: "green"
+	frm.save()
+		.then(() => {
+			frappe.show_alert({
+				message: __(
+					"Successfully reconciled {0} payment row(s) with {1}.", [selected_payment_indexes.length, invoice.name]
+				),
+				indicator: "green"
+			});
+
+			return get_ambiguous_order_ids(frm);
+		})
+		.then((remaining_order_ids) => {
+			if (!remaining_order_ids.length) {
+				dialog.hide();
+				return;
+			}
+
+			dialog.fields_dict.amazon_order_id.df.options = remaining_order_ids.join("\n");
+
+			dialog.fields_dict.amazon_order_id.refresh();
+
+			let current_order_id = dialog.get_value("amazon_order_id");
+
+			let next_order_id = remaining_order_ids.includes(current_order_id) ? current_order_id : remaining_order_ids[0];
+
+			dialog.set_value("amazon_order_id", next_order_id);
+
+			render_reconciliation_ui(frm, dialog, next_order_id);
 		});
-
-		let remaining_order_ids = get_pending_order_ids(frm);
-
-		if (!remaining_order_ids.length) {
-			dialog.hide();
-			return;
-		}
-
-		dialog.fields_dict.amazon_order_id.df.options =remaining_order_ids.join("\n");
-
-		dialog.fields_dict.amazon_order_id.refresh();
-
-		let current_order_id = dialog.get_value("amazon_order_id");
-
-		let next_order_id = remaining_order_ids.includes(current_order_id) ? current_order_id : remaining_order_ids[0];
-
-		dialog.set_value("amazon_order_id", next_order_id);
-
-		render_reconciliation_ui(frm, dialog, next_order_id);
-	});
 }

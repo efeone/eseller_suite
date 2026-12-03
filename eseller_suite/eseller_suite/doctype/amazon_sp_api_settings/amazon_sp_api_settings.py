@@ -571,18 +571,43 @@ def schedule_get_order_details_daily():
 	for amz_setting in amz_settings:
 		get_orders(amz_setting_name=amz_setting.name, last_updated_after=from_date)
 
-def enq_si_submit():
-	sales_invoices = frappe.db.get_all(
-		"Sales Invoice",
-		{"docstatus": 0, "amazon_order_id": ["is", "set"]},
-		pluck="name"
-	)
+def enq_si_submit(amazon_order_ids=None):
+	"""Submit draft Amazon Sales Invoices.
+
+	Pass amazon_order_ids to restrict the sweep to one caller's orders. Without
+	it every draft Amazon invoice on the site is retried, which is wasteful when
+	the caller only cares about a few hundred of them.
+
+	Returns {invoice_name: error} for the ones that could not be submitted.
+	"""
+	filters = {"docstatus": 0, "amazon_order_id": ["is", "set"]}
+	if amazon_order_ids:
+		amazon_order_ids = list(amazon_order_ids)
+		if not amazon_order_ids:
+			return {}
+		filters["amazon_order_id"] = ["in", amazon_order_ids]
+
+	sales_invoices = frappe.db.get_all("Sales Invoice", filters, pluck="name")
+
+	failures = {}
 	for sales_invoice_name in sales_invoices:
 		try:
-			enq_si_submit_doc(sales_invoice_name)
+			blocked_reason = enq_si_submit_doc(sales_invoice_name)
 			frappe.db.commit()
-		except Exception:
+			if blocked_reason:
+				failures[sales_invoice_name] = blocked_reason
+		except Exception as e:
 			frappe.db.rollback()
+			# Previously swallowed outright, which left a draft invoice with no
+			# recorded reason anywhere -- the single biggest blind spot in the
+			# Amazon Payment Entry workflow.
+			failures[sales_invoice_name] = str(e)
+			frappe.log_error(
+				title=f"Failed to submit Amazon Sales Invoice {sales_invoice_name}",
+				message=frappe.get_traceback(),
+			)
+
+	return failures
 
 def enq_si_submit_doc(sales_invoice):
 	sales_invoice_doc = frappe.get_doc("Sales Invoice", sales_invoice)
@@ -644,8 +669,14 @@ def enq_si_submit_doc(sales_invoice):
 
 	if error_records:
 		for record in error_records:
+			# Without this check every re-run inserts the same record again.
+			if frappe.db.exists(
+				"Amazon Failed Invoice Record",
+				{"invoice_id": record["invoice_id"], "error": record["error"]},
+			):
+				continue
 			frappe.get_doc(record).insert(ignore_permissions=True)
-		return  # ← don't submit if there are stock errors
+		return "; ".join(record["error"] for record in error_records)
 	sales_invoice_doc.submit()
 
 def create_report_api_log(report_id, report_type, from_date, to_date):

@@ -17,6 +17,7 @@ from eseller_suite.eseller_suite.doctype.amazon_sp_api_settings.amazon_sp_api im
 	Finances,
 	Orders,
 	SPAPIError,
+	SPAPIThrottled,
 )
 from eseller_suite.eseller_suite.doctype.amazon_sp_api_settings.amazon_sp_api_settings import (
 	AmazonSPAPISettings,
@@ -27,6 +28,9 @@ from eseller_suite.eseller_suite.custom_script.sales_order.sales_order import ge
 
 
 class AmazonRepository:
+	# Amazon caps AmazonOrderIds at 50 per getOrders request.
+	ORDER_ID_CHUNK_SIZE = 50
+
 	def __init__(self, amz_setting: str | AmazonSPAPISettings) -> None:
 		if isinstance(amz_setting, str):
 			amz_setting = frappe.get_doc("Amazon SP API Settings", amz_setting)
@@ -38,6 +42,23 @@ class AmazonRepository:
 			refresh_token=self.amz_setting.refresh_token,
 			country_code=self.amz_setting.country,
 		)
+		# Per-repository memo of the two per-order calls that create_sales_order
+		# otherwise repeats: get_order_items (up to 3x) and the order's financial
+		# events (up to 2x). Scoped to one AmazonRepository instance, i.e. one
+		# sync run, so a later run still sees fresh data from Amazon.
+		self._raw_order_items_cache = {}
+		self._order_items_cache = {}
+		self._financial_events_cache = {}
+
+	def clear_order_cache(self, order_id: str = None) -> None:
+		"""Drop memoised Amazon responses, for one order or all of them."""
+		caches = (
+			self._raw_order_items_cache,
+			self._order_items_cache,
+			self._financial_events_cache,
+		)
+		for cache in caches:
+			cache.pop(order_id, None) if order_id else cache.clear()
 
 	def return_as_list(self, input) -> list:
 		if isinstance(input, list):
@@ -134,6 +155,15 @@ class AmazonRepository:
 					payload = result
 
 				return payload
+			except SPAPIThrottled as e:
+				# make_request already backed off and gave up. Retrying here
+				# cannot help, and a throttle is not a broken integration --
+				# surface it without disabling sync.
+				frappe.log_error(
+					message=f"{e.error}: {e.error_description}",
+					title=f'Method "{sp_api_method.__name__}" throttled',
+				)
+				raise
 			except SPAPIError as e:
 				if e.error not in errors:
 					errors[e.error] = e.error_description
@@ -190,9 +220,7 @@ class AmazonRepository:
 		if not company:
 			company = self.amz_setting.company
 		finances = self.get_finances_instance()
-		financial_events_payload = self.call_sp_api_method(
-			sp_api_method=finances.list_financial_events_by_order_id, order_id=order_id
-		)
+		financial_events_payload = self.list_financial_events(order_id)
 
 		charges_and_fees = {
 			"charges": [],
@@ -619,87 +647,123 @@ class AmazonRepository:
 				failed_sync_record.save(ignore_permissions=True)
 		return item_code
 
-	def get_order_items(self, order_id) -> list:
+	def list_financial_events(self, order_id) -> dict:
+		"""Memoised listFinancialEventsByOrderId. create_sales_order needs the
+		same payload for both get_refunds and get_charges_and_fees."""
+		if order_id not in self._financial_events_cache:
+			finances = self.get_finances_instance()
+			self._financial_events_cache[order_id] = self.call_sp_api_method(
+				sp_api_method=finances.list_financial_events_by_order_id,
+				order_id=order_id,
+			)
+		return self._financial_events_cache[order_id]
+
+	def get_raw_order_items(self, order_id) -> list:
+		"""Memoised getOrderItems, returning every page's raw OrderItems entries.
+
+		Kept separate from get_order_items() because that one maps Amazon items
+		onto ERPNext Item codes and bails out entirely when one cannot be
+		resolved. Callers that only need the untranslated Amazon fields -- the
+		SellerSKU to ASIN map for MFN refunds, for instance -- must not be
+		affected by that.
+		"""
+		if order_id in self._raw_order_items_cache:
+			return self._raw_order_items_cache[order_id]
+
 		orders = self.get_orders_instance()
-		order_items_payload = self.call_sp_api_method(
+		payload = self.call_sp_api_method(
 			sp_api_method=orders.get_order_items, order_id=order_id
 		)
-		if not order_items_payload:
+
+		raw_items = []
+		while payload:
+			raw_items.extend(payload.get("OrderItems") or [])
+			next_token = payload.get("NextToken")
+			if not next_token:
+				break
+			payload = self.call_sp_api_method(
+				sp_api_method=orders.get_order_items,
+				order_id=order_id,
+				next_token=next_token,
+			)
+
+		self._raw_order_items_cache[order_id] = raw_items
+		return raw_items
+
+	def get_order_items(self, order_id) -> list:
+		"""Amazon order items mapped onto ERPNext Item codes, memoised per run."""
+		if order_id in self._order_items_cache:
+			return self._order_items_cache[order_id]
+
+		items = self._build_order_items(order_id)
+		self._order_items_cache[order_id] = items
+		return items
+
+	def _build_order_items(self, order_id) -> list:
+		order_items_list = self.get_raw_order_items(order_id)
+		if not order_items_list:
 			return []
 
 		final_order_items = []
 		warehouse = self.amz_setting.warehouse
 		default_stock_uom = frappe.db.get_single_value("Stock Settings", "stock_uom") or "Nos"
 
-		while True:
-			order_items_list = order_items_payload.get("OrderItems")
-			next_token = order_items_payload.get("NextToken")
+		for order_item in order_items_list:
+			zero_qty_flag = False
+			actual_qty = 0
+			if order_item.get("QuantityOrdered") >= 0:
+				item_amount = float(
+					order_item.get("ItemPrice", {}).get("Amount", 0)
+				)
+				item_tax = float(order_item.get("ItemTax", {}).get("Amount", 0))
+				# shipping_price = float(order_item.get("ShippingPrice", {}).get("Amount", 0))
+				shipping_discount = float(order_item.get("ShippingDiscount", {}).get("Amount", 0))
+				total_order_value = item_amount + item_tax
+				item_qty = float(order_item.get("QuantityOrdered", 0))
+				# In case of Cancelled orders Qty will be 0, Invoice will not get created
+				if not item_qty:
+					item_qty = 1
+					zero_qty_flag = True
+					actual_qty = order_item.get("ProductInfo").get("NumberOfItems")
+				item_rate = item_amount / item_qty
+				item_code = self.get_item_code(order_item, order_id, default_stock_uom=default_stock_uom)
+				if not item_code:
+					return []
 
-			for order_item in order_items_list:
-				zero_qty_flag = False
-				actual_qty = 0
-				if order_item.get("QuantityOrdered") >= 0:
-					item_amount = float(
-						order_item.get("ItemPrice", {}).get("Amount", 0)
-					)
-					item_tax = float(order_item.get("ItemTax", {}).get("Amount", 0))
-					# shipping_price = float(order_item.get("ShippingPrice", {}).get("Amount", 0))
-					shipping_discount = float(order_item.get("ShippingDiscount", {}).get("Amount", 0))
-					total_order_value = item_amount + item_tax
-					item_qty = float(order_item.get("QuantityOrdered", 0))
-					# In case of Cancelled orders Qty will be 0, Invoice will not get created
-					if not item_qty:
-						item_qty = 1
-						zero_qty_flag = True
-						actual_qty = order_item.get("ProductInfo").get("NumberOfItems")
-					item_rate = item_amount / item_qty
-					item_code = self.get_item_code(order_item, order_id, default_stock_uom=default_stock_uom)
-					if not item_code:
-						return []
+				# Get HSN code from Item master
+				item_hsn_code = frappe.db.get_value(
+					"Item", item_code, "gst_hsn_code"
+				)
 
-					# Get HSN code from Item master
-					item_hsn_code = frappe.db.get_value(
-						"Item", item_code, "gst_hsn_code"
-					)
+				amazon_promotion_discount = float(order_item.get("PromotionDiscount", {}).get("Amount", 0))
+				amazon_promotion_discount += shipping_discount
 
-					amazon_promotion_discount = float(order_item.get("PromotionDiscount", {}).get("Amount", 0))
-					amazon_promotion_discount += shipping_discount
+				order_item_dict = {
+					"item_code": item_code,
+					"item_name": order_item.get("SellerSKU"),
+					"description": order_item.get("Title"),
+					"rate": item_rate,
+					"base_rate": item_rate,
+					"qty": item_qty,
+					"amount": item_rate * item_qty,
+					"base_amount": item_rate * item_qty,
+					"uom": default_stock_uom,
+					"stock_uom": default_stock_uom,
+					"warehouse": warehouse,
+					"conversion_factor": 1.0,
+					"allow_zero_valuation_rate": 1,
+					"total_order_value": total_order_value,
+					"zero_qty_flag": zero_qty_flag,
+					"actual_qty": actual_qty,
+					"amazon_promotion_discount": amazon_promotion_discount,
+					"amazon_order_item_id": order_item.get("OrderItemId"),
+				}
 
-					order_item_dict = {
-						"item_code": item_code,
-						"item_name": order_item.get("SellerSKU"),
-						"description": order_item.get("Title"),
-						"rate": item_rate,
-						"base_rate": item_rate,
-						"qty": item_qty,
-						"amount": item_rate * item_qty,
-						"base_amount": item_rate * item_qty,
-						"uom": default_stock_uom,
-						"stock_uom": default_stock_uom,
-						"warehouse": warehouse,
-						"conversion_factor": 1.0,
-						"allow_zero_valuation_rate": 1,
-						"total_order_value": total_order_value,
-						"zero_qty_flag": zero_qty_flag,
-						"actual_qty": actual_qty,
-						"amazon_promotion_discount": amazon_promotion_discount,
-						"amazon_order_item_id": order_item.get("OrderItemId"),
-					}
+				# Add HSN code if available
+				if item_hsn_code:
+					order_item_dict["gst_hsn_code"] = item_hsn_code
 
-					# Add HSN code if available
-					if item_hsn_code:
-						order_item_dict["gst_hsn_code"] = item_hsn_code
-
-					final_order_items.append(order_item_dict)
-
-			if not next_token:
-				break
-
-			order_items_payload = self.call_sp_api_method(
-				sp_api_method=orders.get_order_items,
-				order_id=order_id,
-				next_token=next_token,
-			)
+				final_order_items.append(order_item_dict)
 
 		return final_order_items
 
@@ -817,10 +881,7 @@ class AmazonRepository:
 
 		def get_refunds(self, order_id, order_date, amazon_order_amount=0, fulfillment_channel=None) -> dict:
 			finances = self.get_finances_instance()
-			financial_events_payload = self.call_sp_api_method(
-				sp_api_method=finances.list_financial_events_by_order_id,
-				order_id=order_id,
-			)
+			financial_events_payload = self.list_financial_events(order_id)
 
 			if not (
 				financial_events_payload
@@ -829,19 +890,14 @@ class AmazonRepository:
 			):
 				return []
 
-			# Create mapping from SellerSKU to ASIN from order items (for MFN Orders)
-			sku_to_asin = {}
-			orders = self.get_orders_instance()
-			order_items_payload = self.call_sp_api_method(
-				sp_api_method=orders.get_order_items, order_id=order_id
-			)
-			if order_items_payload:
-				order_items_list = order_items_payload.get("OrderItems", [])
-				for order_item in order_items_list:
-					seller_sku = order_item.get("SellerSKU")
-					asin = order_item.get("ASIN")
-					if seller_sku and asin:
-						sku_to_asin[seller_sku] = asin
+			# Create mapping from SellerSKU to ASIN from order items (for MFN Orders).
+			# get_raw_order_items() is memoised, so this reuses the payload the
+			# caller already paid for rather than issuing a second request.
+			sku_to_asin = {
+				order_item["SellerSKU"]: order_item["ASIN"]
+				for order_item in self.get_raw_order_items(order_id)
+				if order_item.get("SellerSKU") and order_item.get("ASIN")
+			}
 
 			refund_events = []
 
@@ -969,12 +1025,6 @@ class AmazonRepository:
 		amazon_order_amount = order.get("OrderTotal", {}).get("Amount", 0)
 		fulfillment_channel = order.get("FulfillmentChannel")
 		company = self.amz_setting.company
-		so_id = None
-		so_docstatus = 0
-		unformated_refunds = get_refunds(self, order_id, order_date, amazon_order_amount, fulfillment_channel)
-		refunds = group_returns_by_posting_datetime(unformated_refunds)
-
-		items = self.get_order_items(order_id)
 		so_result = frappe.db.get_value(
 			"Sales Order",
 			{"amazon_order_id": order_id},
@@ -983,6 +1033,9 @@ class AmazonRepository:
 		)
 		so_id = so_result.name if so_result else None
 		so_docstatus = so_result.docstatus if so_result else 0
+
+		unformated_refunds = get_refunds(self, order_id, order_date, amazon_order_amount, fulfillment_channel)
+		refunds = group_returns_by_posting_datetime(unformated_refunds)
 
 		if so_id and refunds and so_docstatus:
 			si = frappe.db.exists(
@@ -1787,6 +1840,81 @@ class AmazonRepository:
 		if run_si_submit_job == 1:
 			frappe.enqueue("eseller_suite.eseller_suite.doctype.amazon_sp_api_settings.amazon_sp_api_settings.enq_si_submit", queue="long")
 		return sales_orders
+
+	def fetch_order_payloads(self, order_ids: list) -> tuple[dict, dict]:
+		"""Fetch raw Amazon order payloads for the given IDs.
+
+		Returns ({order_id: payload}, {order_id: reason}). Every requested ID
+		appears in exactly one of the two, so a caller can never lose an order
+		without being told why.
+
+		When eSeller Settings enables it, IDs are fetched in chunks via
+		getOrders, which replaces up to 50 getOrder calls with one. getOrders
+		filters by order status, so an order in an unexpected state is simply
+		absent from the response with no error -- hence the mandatory diff and
+		per-order fallback below. No status or fulfilment-channel filter is sent
+		with the chunk, matching what getOrder returns for a single ID.
+		"""
+		order_ids = list(dict.fromkeys(order_id for order_id in order_ids if order_id))
+		if not order_ids:
+			return {}, {}
+
+		payloads = {}
+		errors = {}
+
+		if frappe.db.get_single_value("eSeller Settings", "use_chunked_order_fetch"):
+			for start in range(0, len(order_ids), self.ORDER_ID_CHUNK_SIZE):
+				chunk = order_ids[start : start + self.ORDER_ID_CHUNK_SIZE]
+				try:
+					payloads.update(self._fetch_order_chunk(chunk))
+				except Exception:
+					# The per-order pass below still covers this whole chunk.
+					frappe.log_error(
+						title="Amazon chunked order fetch failed",
+						message=f"Order IDs: {', '.join(chunk)}\n{frappe.get_traceback()}",
+					)
+
+		for order_id in order_ids:
+			if order_id in payloads:
+				continue
+			try:
+				payload = self.call_sp_api_method(
+					sp_api_method=self.get_orders_instance().get_order,
+					order_id=order_id,
+				)
+				if payload:
+					payloads[order_id] = payload
+				else:
+					errors[order_id] = _("Amazon returned no order for this ID")
+			except Exception as e:
+				errors[order_id] = str(e)
+
+		return payloads, errors
+
+	def _fetch_order_chunk(self, order_ids: list) -> dict:
+		"""One getOrders call for up to ORDER_ID_CHUNK_SIZE IDs, paged out."""
+		orders = self.get_orders_instance()
+		payload = self.call_sp_api_method(
+			sp_api_method=orders.get_orders,
+			amazon_order_ids=order_ids,
+			max_results=self.ORDER_ID_CHUNK_SIZE,
+		)
+
+		found = {}
+		while payload:
+			for order in payload.get("Orders") or []:
+				order_id = order.get("AmazonOrderId")
+				if order_id:
+					found[order_id] = order
+
+			next_token = payload.get("NextToken")
+			if not next_token:
+				break
+			payload = self.call_sp_api_method(
+				sp_api_method=orders.get_orders, next_token=next_token
+			)
+
+		return found
 
 	def get_catalog_items_instance(self) -> CatalogItems:
 		return CatalogItems(**self.instance_params)

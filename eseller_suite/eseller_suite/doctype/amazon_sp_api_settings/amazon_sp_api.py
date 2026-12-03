@@ -1,6 +1,7 @@
 # Copyright (c) 2024, efeone and contributors
 # For license information, please see license.txt
 
+import time
 import urllib.parse
 
 import frappe
@@ -9,6 +10,7 @@ from requests import request
 
 __all__ = [
 	"SPAPIError",
+	"SPAPIThrottled",
 	"Finances",
 	"Orders",
 	"CatalogItems",
@@ -77,6 +79,16 @@ class SPAPIError(Exception):
 		super().__init__(*args)
 
 
+class SPAPIThrottled(SPAPIError):
+	"""
+	Raised when Amazon keeps returning 429 after the backoff is exhausted.
+
+	Kept distinct from SPAPIError so callers can tell "come back later" apart
+	from "this request is wrong". A throttle must never be treated as a fatal
+	error that disables the integration.
+	"""
+
+
 class SPAPI(object):
 	"""Base Amazon SP-API class"""
 
@@ -84,6 +96,11 @@ class SPAPI(object):
 	AUTH_URL = "https://api.amazon.com/auth/o2/token"
 
 	BASE_URI = "/"
+
+	# 429 backoff: 2s, 4s, 8s, 16s, 32s, capped at MAX_THROTTLE_DELAY
+	MAX_THROTTLE_RETRIES = 5
+	THROTTLE_BASE_DELAY = 2
+	MAX_THROTTLE_DELAY = 60
 
 	def __init__(
 		self,
@@ -128,6 +145,7 @@ class SPAPI(object):
 	def get_headers(self) -> dict:
 		return {"x-amz-access-token": self.get_access_token(), "Content-Type": "application/json; charset=utf-8"}
 
+	@staticmethod
 	def _mask_headers(
 		headers: dict,
 		hide_keys=("authorization", "x-amz-access-token", "x-amz-security-token"),
@@ -141,6 +159,16 @@ class SPAPI(object):
 			else:
 				masked[k] = v
 		return masked
+
+	def _throttle_delay(self, response, attempt: int) -> float:
+		"""Seconds to wait before retrying a 429, honouring Retry-After if sent."""
+		retry_after = response.headers.get("Retry-After")
+		if retry_after:
+			try:
+				return min(float(retry_after), self.MAX_THROTTLE_DELAY)
+			except ValueError:
+				pass
+		return min(self.THROTTLE_BASE_DELAY * (2**attempt), self.MAX_THROTTLE_DELAY)
 
 	def make_request(
 		self,
@@ -158,14 +186,33 @@ class SPAPI(object):
 		headers = self.get_headers()
 
 		try:
-			response = request(
-				method=method,
-				url=url,
-				params=params,
-				data=data,
-				headers=headers,
-				timeout=30,  # optional but safer
-			)
+			# Amazon throttles per operation, and some quotas are as low as one
+			# request per minute. A 429 means "come back later", so absorb it
+			# here instead of letting the caller treat it as a hard failure.
+			for attempt in range(self.MAX_THROTTLE_RETRIES + 1):
+				response = request(
+					method=method,
+					url=url,
+					params=params,
+					data=data,
+					headers=headers,
+					timeout=30,  # optional but safer
+				)
+
+				if response.status_code != 429:
+					break
+
+				if attempt == self.MAX_THROTTLE_RETRIES:
+					raise SPAPIThrottled(
+						f"Throttled by Amazon after {attempt + 1} attempts: {url}",
+						error="QuotaExceeded",
+						error_description=(
+							f"{method} {url} returned 429 on every attempt. "
+							"Reduce the batch size or retry later."
+						),
+					)
+
+				time.sleep(self._throttle_delay(response, attempt))
 
 			# Log request + response if not 2xx
 			if response.status_code < 200 or response.status_code >= 300:
@@ -174,7 +221,7 @@ class SPAPI(object):
 					message=(
 						f"METHOD: {method}\n"
 						f"URL: {response.url}\n"
-						f"Headers: {headers}\n"
+						f"Headers: {self._mask_headers(headers)}\n"
 						f"Params: {params}\n"
 						f"Data: {data}\n\n"
 						f"Status: {response.status_code}\n"
@@ -257,7 +304,7 @@ class Orders(SPAPI):
 		max_results: int = 100,
 		easyship_shipment_statuses: list = None,
 		next_token: str = None,
-		amazon_order_ids: str = None,
+		amazon_order_ids: str | list = None,
 		actual_fulfillment_supply_source_id: str = None,
 		is_ispu: bool = False,
 		store_chain_store_id: str = None,
@@ -288,7 +335,14 @@ class Orders(SPAPI):
 			data["MarketplaceIds"] = marketplace_ids
 
 		if amazon_order_ids:
-			data["AmazonOrderIds"] = amazon_order_ids
+			# Amazon rejects AmazonOrderIds combined with a date range, so the
+			# date filters are dropped whenever explicit IDs are asked for.
+			for date_key in ("CreatedAfter", "CreatedBefore", "LastUpdatedAfter", "LastUpdatedBefore"):
+				data.pop(date_key, None)
+
+			if isinstance(amazon_order_ids, str):
+				amazon_order_ids = [amazon_order_ids]
+			self.list_to_dict("AmazonOrderIds", list(amazon_order_ids), data)
 
 		return self.make_request(params=data)
 
