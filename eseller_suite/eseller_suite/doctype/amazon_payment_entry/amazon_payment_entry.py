@@ -17,6 +17,27 @@ from eseller_suite.eseller_suite.utils import is_old_data
 # A sync pass that fails to shrink the pending set will not shrink it next time
 # either, so the loop stops on its own. The cap is a backstop, not the exit.
 MAX_SYNC_PASSES = 5
+
+# Status Reason codes. RECONCILE is the only one the operator can clear from
+# this form, and it is what gates the Reconcile Invoices button.
+RECONCILE = 'reconcile'
+BLOCKED = 'blocked'
+WAITING = 'waiting'
+
+# Transaction types _process_primary_transaction, _apply_expense_account_rules
+# or _process_cancellation can act on. Anything else needs a human.
+HANDLED_TRANSACTION_TYPES = {
+	'Order Payment',
+	'Amazon Easy Ship Charges',
+	'Fulfillment Fee Refund',
+	'Refund',
+	'Other',
+	'Unavailable balance',
+	"Previous statement's unavailable balance",
+	'Service Fees',
+	'Inventory Reimbursement',
+	'Cancellation',
+}
 SYNC_JOB_TIMEOUT = 18000
 
 # Fixed set of every account_field your _apply_expense_account_rules / _process_cancellation
@@ -257,6 +278,11 @@ class AmazonPaymentEntry(Document):
 			row for row in self.payment_details
 			if not row.ready_to_process and not row.ignore_transaction
 		]
+
+	@frappe.whitelist()
+	def get_reconcilable_order_ids(self):
+		'''Order IDs the Reconcile Invoices dialog can resolve on this document.'''
+		return reconcilable_order_ids(self.pending_rows())
 
 	def _publish_progress(self, event, progress, total):
 		frappe.publish_realtime(
@@ -1036,13 +1062,43 @@ def build_pending_reasons(pending_rows, blocked=None, fetch_errors=None, invoice
 		elif error:
 			reason = _('Amazon fetch failed. See Last Sync Error.')
 		else:
-			reason = _invoice_state_reason(
-				order_id, so_state, si_state, blocked_invoices, _is_return_row(row)
+			_code, reason = _invoice_state_reason(
+				row, order_id, so_state, si_state, blocked_invoices
 			)
 
 		reasons[row.name] = (reason, error)
 
 	return reasons
+
+
+def reconcilable_order_ids(pending_rows):
+	'''Order IDs the Reconcile Invoices dialog can actually resolve.
+
+	Derived from the same classifier that writes Status Reason, so the button
+	appears exactly when a row tells the operator to use it.
+	'''
+	order_ids = [
+		row.order_id.strip()
+		for row in pending_rows
+		if row.order_id and row.order_id.strip() not in ('', '---')
+	]
+	if not order_ids:
+		return []
+
+	blocked = orders_awaiting_afn_log(set(order_ids))
+	so_state = sales_order_docstatus_map(order_ids)
+	si_state = _sales_invoice_state(order_ids)
+
+	reconcilable = set()
+	for row in pending_rows:
+		order_id = (row.order_id or '').strip()
+		if not order_id or order_id == '---' or order_id in blocked:
+			continue
+		code, _message = _invoice_state_reason(row, order_id, so_state, si_state, {})
+		if code == RECONCILE:
+			reconcilable.add(order_id)
+
+	return sorted(reconcilable)
 
 
 def _sales_invoice_state(order_ids):
@@ -1097,36 +1153,58 @@ def _is_return_row(row):
 	)
 
 
-def _invoice_state_reason(order_id, so_state, si_state, blocked_invoices, is_return=False):
+def _invoice_state_reason(row, order_id, so_state, si_state, blocked_invoices):
+	'''(code, message) for one pending row.
+
+	The code is what decides whether Reconcile Invoices is offered, so the
+	button and the message can never disagree -- telling an operator to use a
+	button that is not on screen is worse than saying nothing.
+	'''
 	counts = si_state.get(order_id, {'submitted': 0, 'draft': 0, 'returns': 0})
+	is_return = _is_return_row(row)
 
 	if counts['submitted'] > 1:
-		return _('{0} submitted invoices for this order. Use Reconcile Invoices.').format(
-			counts['submitted']
-		)
+		return RECONCILE, _(
+			'{0} submitted invoices for this order. Use Reconcile Invoices.'
+		).format(counts['submitted'])
 
 	if counts['draft']:
 		blocked = blocked_invoices.get(order_id)
 		if blocked:
-			return _('Sales Invoice could not be submitted: {0}').format(blocked)
-		return _('Sales Invoice is still in Draft.')
+			return BLOCKED, _('Sales Invoice could not be submitted: {0}').format(blocked)
+		return WAITING, _('Sales Invoice is still in Draft.')
 
 	if order_id not in so_state:
-		return _('No Sales Order exists for this order.')
+		return WAITING, _('No Sales Order exists for this order.')
 
 	if so_state[order_id] == 0:
-		return _('Sales Order is still in Draft.')
+		return WAITING, _('Sales Order is still in Draft.')
 
 	if not counts['submitted']:
-		return _('Sales Order is submitted but has no Sales Invoice.')
+		return WAITING, _('Sales Order is submitted but has no Sales Invoice.')
 
 	if is_return and not counts['returns']:
-		return _(
+		return BLOCKED, _(
 			'Refund row with no return invoice. Amazon reported no refund for this '
 			'order, or the return invoice could not be created.'
 		)
 
-	return _('Invoice found but the amount does not match. Use Reconcile Invoices.')
+	if is_return and counts['returns'] > 1:
+		return RECONCILE, _(
+			'{0} return invoices for this order. Use Reconcile Invoices.'
+		).format(counts['returns'])
+
+	# One submitted invoice, nothing ambiguous about it, yet the row did not
+	# resolve. The transaction type itself carries no processing rule, so no
+	# amount of reconciling or re-fetching will help.
+	if row.transaction_type not in HANDLED_TRANSACTION_TYPES:
+		return BLOCKED, _(
+			'Transaction type "{0}" has no processing rule. Resolve it manually.'
+		).format(row.transaction_type)
+
+	return RECONCILE, _(
+		'Invoice found but it could not be matched automatically. Use Reconcile Invoices.'
+	)
 
 
 

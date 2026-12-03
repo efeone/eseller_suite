@@ -109,12 +109,14 @@ function handle_custom_buttons(frm) {
 			}, 'Fetch');
 		}
 
-		get_ambiguous_order_ids(frm).then((order_ids) => {
+		get_reconcilable_order_ids(frm).then((order_ids) => {
 			if (order_ids.length) {
 				frm.add_custom_button(__("Reconcile Invoices"), () => {
 					show_payment_reconciliation_dialog(frm, order_ids);
 				});
 			}
+		}).catch(() => {
+			// Never let a failed lookup hide the rest of the form's buttons.
 		});
 	}
 }
@@ -285,29 +287,20 @@ function get_pending_order_ids(frm) {
  * so it is only offered for orders that actually have more than one submitted
  * invoice. Offering it for every pending order buried those few among thousands.
  */
-async function get_ambiguous_order_ids(frm) {
-	let pending = get_pending_order_ids(frm);
-
-	if (!pending.length) {
-		return [];
-	}
-
-	let invoices = await frappe.db.get_list("Sales Invoice", {
-		filters: {
-			docstatus: 1,
-			is_return: 0,
-			amazon_order_id: ["in", pending],
-		},
-		fields: ["amazon_order_id"],
-		limit: 0,
+/**
+ * Ask the server which orders Reconcile Invoices can actually resolve.
+ *
+ * This used to count submitted invoices in the browser and offer the button
+ * only when an order had more than one. That disagreed with the Status Reason
+ * the server writes, so rows could say "Use Reconcile Invoices" while the
+ * button was nowhere on screen. One classifier, one answer.
+ */
+async function get_reconcilable_order_ids(frm) {
+	const response = await frm.call({
+		method: "get_reconcilable_order_ids",
+		doc: frm.doc,
 	});
-
-	let counts = {};
-	for (const invoice of invoices) {
-		counts[invoice.amazon_order_id] = (counts[invoice.amazon_order_id] || 0) + 1;
-	}
-
-	return pending.filter((order_id) => counts[order_id] > 1);
+	return response?.message || [];
 }
 
 function is_return_row(row) {
@@ -320,7 +313,7 @@ function is_return_row(row) {
 function get_reconciled_invoice_ids(frm) {
 	return new Set(
 		(frm.doc.payment_details || [])
-			.map(row => row.sales_invoice)
+			.flatMap(row => [row.sales_invoice, row.return_sales_invoice])
 			.filter(Boolean)
 	);
 }
@@ -357,12 +350,17 @@ async function render_reconciliation_ui(frm, dialog, amazon_order_id) {
 		for selected Amazon Order ID
 	*/
 
+	/*
+		Both kinds are listed. A refund row is settled by a RETURN invoice and a
+		normal row by the original, so filtering to one kind left the dialog
+		empty for whichever rows it excluded.
+	*/
+
 	let invoices = await frappe.db.get_list(
 		"Sales Invoice",
 		{
 			filters: {
 				docstatus: 1,
-				is_return: 0,
 				amazon_order_id: amazon_order_id
 			},
 			fields: [
@@ -371,7 +369,8 @@ async function render_reconciliation_ui(frm, dialog, amazon_order_id) {
 				"grand_total",
 				"company",
 				"customer",
-				"debit_to"
+				"debit_to",
+				"is_return"
 			],
 			limit: 0
 		}
@@ -539,6 +538,9 @@ async function render_reconciliation_ui(frm, dialog, amazon_order_id) {
 								<th>
 									${__("Invoice ID")}
 								</th>
+								<th>
+									${__("Type")}
+								</th>
 								<th class="text-right">
 									${__("Amount")}
 								</th>
@@ -564,6 +566,9 @@ async function render_reconciliation_ui(frm, dialog, amazon_order_id) {
 													${invoice.name}
 												</a>
 											</td>
+											<td>
+												${cint(invoice.is_return) ? __("Return") : __("Invoice")}
+											</td>
 											<td class="text-right">
 												${format_currency(flt(invoice.grand_total))}
 											</td>
@@ -573,7 +578,7 @@ async function render_reconciliation_ui(frm, dialog, amazon_order_id) {
 
 								: `
 									<tr>
-										<td colspan="3" class="text-center text-muted">
+										<td colspan="4" class="text-center text-muted">
 											${__("No submitted Sales Invoices found.")}
 										</td>
 									</tr>
@@ -877,29 +882,37 @@ function reconcile_selected_rows(frm, dialog) {
 
 function complete_reconciliation(frm, dialog, selected_payment_indexes, invoice) {
 	/*
-		A refund row is settled by a RETURN invoice, so pointing it at the
-		original invoice would reconcile it against the wrong document. The
-		dialog only lists non-return invoices, so those rows are refused here.
+		A refund row is settled by a RETURN invoice and a normal row by the
+		original. Mixing them would write the invoice into the wrong field and
+		reconcile the row against the wrong document, so the kinds must match.
 	*/
-	let refund_rows = selected_payment_indexes.filter(index =>
-		is_return_row(dialog._payment_rows[index])
+	let invoice_is_return = cint(invoice.is_return) === 1;
+	let mismatched = selected_payment_indexes.filter(
+		index => is_return_row(dialog._payment_rows[index]) !== invoice_is_return
 	);
 
-	if (refund_rows.length) {
+	if (mismatched.length) {
 		frappe.msgprint({
-			title: __("Cannot Reconcile Refund Rows"),
+			title: __("Invoice Type Does Not Match"),
 			indicator: "red",
-			message: __(
-				"{0} of the selected row(s) are refunds and need a return invoice, not this one. Deselect them and reconcile the remaining rows.",
-				[refund_rows.length]
-			),
+			message: invoice_is_return
+				? __(
+					"{0} of the selected row(s) are not refunds, so they cannot be settled by a return invoice. Select the original invoice for them instead.",
+					[mismatched.length]
+				)
+				: __(
+					"{0} of the selected row(s) are refunds and need a return invoice, not the original. Select a Return from the list instead.",
+					[mismatched.length]
+				),
 		});
 		return;
 	}
 
+	let invoice_field = invoice_is_return ? "return_sales_invoice" : "sales_invoice";
+
 	selected_payment_indexes.forEach(index => {
 		let row = dialog._payment_rows[index];
-		frappe.model.set_value(row.doctype, row.name, "sales_invoice", invoice.name);
+		frappe.model.set_value(row.doctype, row.name, invoice_field, invoice.name);
 		frappe.model.set_value(row.doctype, row.name, "customer", invoice.customer);
 		frappe.model.set_value(row.doctype, row.name, "company", invoice.company);
 		frappe.model.set_value(row.doctype, row.name, "default_receivable_account", invoice.debit_to);
@@ -919,7 +932,7 @@ function complete_reconciliation(frm, dialog, selected_payment_indexes, invoice)
 				indicator: "green"
 			});
 
-			return get_ambiguous_order_ids(frm);
+			return get_reconcilable_order_ids(frm);
 		})
 		.then((remaining_order_ids) => {
 			if (!remaining_order_ids.length) {
