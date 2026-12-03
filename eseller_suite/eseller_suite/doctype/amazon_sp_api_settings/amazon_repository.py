@@ -21,7 +21,7 @@ from eseller_suite.eseller_suite.doctype.amazon_sp_api_settings.amazon_sp_api im
 from eseller_suite.eseller_suite.doctype.amazon_sp_api_settings.amazon_sp_api_settings import (
 	AmazonSPAPISettings,
 )
-from frappe.utils import getdate, add_days, get_datetime
+from frappe.utils import getdate, add_days, get_datetime, flt
 
 from eseller_suite.eseller_suite.custom_script.sales_order.sales_order import get_account_head
 
@@ -1122,7 +1122,9 @@ class AmazonRepository:
 
 				existing_returns = tuple(
 					frappe.db.get_all(
-						"Sales Invoice", {"return_against": si}, pluck="name"
+						"Sales Invoice",
+						{"return_against": si, "docstatus": 1},
+						pluck="name",
 					)
 				)
 
@@ -1166,22 +1168,13 @@ class AmazonRepository:
 
 				# Process items for this refund
 				refund_items_processed = False
-				returned_qty_map = {}
-				if existing_returns:
-					returned_qty_rows = frappe.db.get_all(
-						"Sales Invoice Item",
-						filters={"parent": ["in", existing_returns]},
-						fields=["item_code", "qty"]
-					)
-					for row in returned_qty_rows:
-						returned_qty_map[row.item_code] = returned_qty_map.get(row.item_code, 0) + (row.qty or 0)
-
 				si_items_data = frappe.db.get_all(
 					"Sales Invoice Item",
 					filters={"parent": si},
-					fields=["name", "item_code", "qty", "rate", "gst_hsn_code", "warehouse"]
+					fields=["name", "item_code", "qty", "rate", "gst_hsn_code", "warehouse"],
+					order_by="idx",
 				)
-				si_item_map = {row.item_code: row for row in si_items_data}
+				pending_qty_map = get_pending_return_qty(si_items_data, existing_returns)
 
 				for item in refund.get("items", []):
 					if not item.get("item_code"):
@@ -1194,21 +1187,31 @@ class AmazonRepository:
 					if not actual_item:
 						continue
 
-					returned_qty = returned_qty_map.get(actual_item, 0)
 					item_qty = float(item.get("qty") or 0)
 					amazon_order_item_id = item.get("amazon_order_item_id", '')
 					item_amount = float(item.get("amount") or 0)
-					si_item = si_item_map.get(actual_item)
-					if not si_item:
-						continue
-					original_qty = si_item.qty or 0
-					if original_qty >= (returned_qty + item_qty):
+
+					# The same item can sit on several invoice rows - one per fulfilment
+					# centre - so spread the refunded qty over the rows that still have
+					# something left to return. ERPNext validates a return row against the
+					# single invoice row it points at, not against the item as a whole.
+					pending_qty = item_qty
+					for si_item in si_items_data:
+						if pending_qty <= 0:
+							break
+						if si_item.item_code != actual_item:
+							continue
+
+						qty_to_return = min(pending_qty, pending_qty_map.get(si_item.name, 0))
+						if qty_to_return <= 0:
+							continue
+
 						rate = abs(item_amount / item_qty) if item_qty else (si_item.rate or 0)
 						original_item_hsn = si_item.gst_hsn_code or frappe.db.get_value("Item", actual_item, "gst_hsn_code")
 
 						return_item = {
 							"item_code": actual_item,
-							"qty": -1 * item_qty,
+							"qty": -1 * qty_to_return,
 							"rate": rate,
 							"sales_order": so_id,
 							"sales_invoice_item": si_item.name,
@@ -1219,14 +1222,20 @@ class AmazonRepository:
 							return_item["gst_hsn_code"] = original_item_hsn
 
 						return_si.append("items", return_item)
-						frappe.db.set_value(
-							"Sales Invoice Item",
-							{"parent": si, "item_code": actual_item},
-							"refunded",
-							1,
-						)
+						frappe.db.set_value("Sales Invoice Item", si_item.name, "refunded", 1)
+						pending_qty_map[si_item.name] -= qty_to_return
+						pending_qty -= qty_to_return
 						refund_items_processed = True
 						return_created = True
+
+					if pending_qty > 0:
+						frappe.log_error(
+							title="Return Invoice - Refund Qty Exceeds Invoice",
+							message=(
+								f"Order ID: {order_id}, Invoice: {si}, Item: {actual_item}, "
+								f"Refunded Qty: {item_qty}, Qty Not Returnable: {pending_qty}"
+							),
+						)
 
 				# Add charges and fees if items were processed
 				if refund_items_processed or len(return_si.get('items', []))>0:
@@ -1920,6 +1929,42 @@ def get_so_id_from_si(sales_invoice):
 	""", (sales_invoice))
 
 	return result[0][0] if result else None
+
+def get_pending_return_qty(si_items_data, existing_returns):
+	"""Qty still returnable on each Sales Invoice row, keyed by the row name.
+
+	An order fulfilled from more than one centre lands the same item on several
+	invoice rows, so the qty left to return has to be tracked per row rather than
+	per item code.
+	"""
+	pending_qty_map = {row.name: flt(row.qty) for row in si_items_data}
+	if not existing_returns:
+		return pending_qty_map
+
+	returned_rows = frappe.db.get_all(
+		"Sales Invoice Item",
+		filters={"parent": ["in", existing_returns]},
+		fields=["item_code", "qty", "sales_invoice_item"],
+	)
+
+	unlinked_qty_map = {}
+	for row in returned_rows:
+		returned_qty = abs(flt(row.qty))
+		if row.sales_invoice_item in pending_qty_map:
+			pending_qty_map[row.sales_invoice_item] -= returned_qty
+		else:
+			# returns made before the rows were linked back to the invoice
+			unlinked_qty_map[row.item_code] = unlinked_qty_map.get(row.item_code, 0) + returned_qty
+
+	for si_item in si_items_data:
+		unlinked_qty = unlinked_qty_map.get(si_item.item_code, 0)
+		if unlinked_qty <= 0:
+			continue
+		consumed = min(unlinked_qty, pending_qty_map[si_item.name])
+		pending_qty_map[si_item.name] -= consumed
+		unlinked_qty_map[si_item.item_code] = unlinked_qty - consumed
+
+	return pending_qty_map
 
 def group_returns_by_posting_datetime(payload):
 	grouped_returns = []
