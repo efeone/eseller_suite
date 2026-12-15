@@ -151,8 +151,9 @@ class TestThrottleHandling(FrappeTestCase):
 
 
 class TestOrderIdSerialisation(FrappeTestCase):
-	"""AmazonOrderIds was assigned raw while every other list param used the
-	indexed form, and no caller had ever passed more than one ID."""
+	"""Every list param had used the MWS-style `key[0]` form, which SP-API
+	ignores. With AmazonOrderIds dropped and the date filters removed
+	alongside it, Amazon answered 400 InvalidInput."""
 
 	def _params(self, amazon_order_ids):
 		orders_api = SPAPI.__new__(SPAPI)
@@ -164,20 +165,34 @@ class TestOrderIdSerialisation(FrappeTestCase):
 		orders_api.__class__ = Orders
 		with patch.object(Orders, 'make_request', return_value={}) as request:
 			orders_api.get_orders(
-				last_updated_after='2026-01-01', amazon_order_ids=amazon_order_ids
+				last_updated_after='2026-01-01',
+				order_statuses=['Shipped', 'Canceled'],
+				amazon_order_ids=amazon_order_ids,
 			)
 		return request.call_args.kwargs['params']
 
-	def test_multiple_ids_use_the_indexed_form(self):
+	def test_multiple_ids_are_comma_separated(self):
 		params = self._params(['404-1', '404-2'])
 
-		self.assertEqual(params['AmazonOrderIds[0]'], '404-1')
-		self.assertEqual(params['AmazonOrderIds[1]'], '404-2')
+		self.assertEqual(params['AmazonOrderIds'], '404-1,404-2')
 
 	def test_a_single_id_string_still_works(self):
 		params = self._params('404-1')
 
-		self.assertEqual(params['AmazonOrderIds[0]'], '404-1')
+		self.assertEqual(params['AmazonOrderIds'], '404-1')
+
+	def test_a_comma_joined_string_is_not_treated_as_one_id(self):
+		"""The desk dialog and AFN Order Shipment Log both join with commas."""
+		params = self._params('404-1, 404-2')
+
+		self.assertEqual(params['AmazonOrderIds'], '404-1,404-2')
+
+	def test_other_list_params_are_comma_separated(self):
+		params = self._params(None)
+
+		self.assertEqual(params['OrderStatuses'], 'Shipped,Canceled')
+		self.assertEqual(params['MarketplaceIds'], 'A21TJRUUN4KGV')
+		self.assertEqual(params['LastUpdatedAfter'], '2026-01-01')
 
 	def test_date_filters_are_dropped_when_ids_are_given(self):
 		"""Amazon rejects AmazonOrderIds combined with a date range."""

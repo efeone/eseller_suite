@@ -279,11 +279,6 @@ class AmazonPaymentEntry(Document):
 			if not row.ready_to_process and not row.ignore_transaction
 		]
 
-	@frappe.whitelist()
-	def get_reconcilable_order_ids(self):
-		'''Order IDs the Reconcile Invoices dialog can resolve on this document.'''
-		return reconcilable_order_ids(self.pending_rows())
-
 	def _publish_progress(self, event, progress, total):
 		frappe.publish_realtime(
 			event,
@@ -1069,6 +1064,22 @@ def build_pending_reasons(pending_rows, blocked=None, fetch_errors=None, invoice
 		reasons[row.name] = (reason, error)
 
 	return reasons
+
+
+@frappe.whitelist()
+def get_reconcilable_order_ids(amazon_payment_entry):
+	'''Order IDs the Reconcile Invoices dialog can resolve on this document.
+
+	Deliberately a module function taking a name, not a document method. A
+	`frm.call` with a doc payload goes through run_doc_method, which calls
+	check_if_latest() and so takes a `SELECT ... FOR UPDATE` on the row. Under
+	MariaDB snapshot isolation that read raises ER_CHECKREAD -- reported as
+	"Deadlock Occurred" -- whenever a background invoice job is writing the same
+	document, which is precisely when the form refreshes and asks for this.
+	'''
+	frappe.has_permission('Amazon Payment Entry', 'read', amazon_payment_entry, throw=True)
+	doc = frappe.get_doc('Amazon Payment Entry', amazon_payment_entry)
+	return reconcilable_order_ids(doc.pending_rows())
 
 
 def reconcilable_order_ids(pending_rows):

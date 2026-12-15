@@ -264,10 +264,19 @@ class SPAPI(object):
 			# Re-raise so caller sees failure
 			raise
 
-	def list_to_dict(self, key: str, values: list, data: dict) -> None:
-		if values and isinstance(values, list):
-			for idx in range(len(values)):
-				data[f"{key}[{idx}]"] = values[idx]
+	def set_list_param(self, key: str, values: str | list, data: dict) -> None:
+		"""SP-API expects list query params comma separated. The MWS-style
+		`key[0]` form is silently ignored, so the filter never reaches Amazon
+		and the request is judged as if the param had been left out."""
+		if isinstance(values, str):
+			values = values.split(",")
+
+		if not values:
+			return
+
+		values = [str(value).strip() for value in values if str(value).strip()]
+		if values:
+			data[key] = ",".join(values)
 
 
 class Finances(SPAPI):
@@ -324,15 +333,14 @@ class Orders(SPAPI):
 			StoreChainStoreId=store_chain_store_id,
 		)
 
-		self.list_to_dict("OrderStatuses", order_statuses, data)
-		self.list_to_dict("MarketplaceIds", marketplace_ids, data)
-		self.list_to_dict("FulfillmentChannels", fulfillment_channels, data)
-		self.list_to_dict("PaymentMethods", payment_methods, data)
-		self.list_to_dict("EasyShipShipmentStatuses", easyship_shipment_statuses, data)
+		self.set_list_param("OrderStatuses", order_statuses, data)
+		self.set_list_param("MarketplaceIds", marketplace_ids, data)
+		self.set_list_param("FulfillmentChannels", fulfillment_channels, data)
+		self.set_list_param("PaymentMethods", payment_methods, data)
+		self.set_list_param("EasyShipShipmentStatuses", easyship_shipment_statuses, data)
 
 		if not marketplace_ids:
-			marketplace_ids = [self.marketplace_id]
-			data["MarketplaceIds"] = marketplace_ids
+			self.set_list_param("MarketplaceIds", [self.marketplace_id], data)
 
 		if amazon_order_ids:
 			# Amazon rejects AmazonOrderIds combined with a date range, so the
@@ -340,9 +348,7 @@ class Orders(SPAPI):
 			for date_key in ("CreatedAfter", "CreatedBefore", "LastUpdatedAfter", "LastUpdatedBefore"):
 				data.pop(date_key, None)
 
-			if isinstance(amazon_order_ids, str):
-				amazon_order_ids = [amazon_order_ids]
-			self.list_to_dict("AmazonOrderIds", list(amazon_order_ids), data)
+			self.set_list_param("AmazonOrderIds", amazon_order_ids, data)
 
 		return self.make_request(params=data)
 

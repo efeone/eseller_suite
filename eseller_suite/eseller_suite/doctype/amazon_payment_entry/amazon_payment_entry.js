@@ -296,11 +296,13 @@ function get_pending_order_ids(frm) {
  * button was nowhere on screen. One classifier, one answer.
  */
 async function get_reconcilable_order_ids(frm) {
-	const response = await frm.call({
-		method: "get_reconcilable_order_ids",
-		doc: frm.doc,
-	});
-	return response?.message || [];
+	// Sends the name, not the doc: a doc payload would lock the row and collide
+	// with any background invoice job writing it.
+	const order_ids = await frappe.xcall(
+		"eseller_suite.eseller_suite.doctype.amazon_payment_entry.amazon_payment_entry.get_reconcilable_order_ids",
+		{ amazon_payment_entry: frm.doc.name }
+	);
+	return order_ids || [];
 }
 
 function is_return_row(row) {
