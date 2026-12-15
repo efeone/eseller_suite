@@ -81,6 +81,7 @@ def get_data(filters):
 		WHERE
 			so.docstatus = 0
 			AND IFNULL(so.amazon_order_id, '') != ''
+			AND IFNULL(so.amazon_order_status, '') != 'Canceled'
 			AND so.transaction_date BETWEEN %(from_date)s AND %(to_date)s
 			AND NOT EXISTS (
 				SELECT 1
