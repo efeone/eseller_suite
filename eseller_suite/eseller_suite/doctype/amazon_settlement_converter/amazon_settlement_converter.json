@@ -1,5 +1,6 @@
 {
  "actions": [],
+ "allow_copy": 1,
  "creation": "2026-12-10 15:41:57.754067",
  "doctype": "DocType",
  "engine": "InnoDB",
@@ -23,10 +24,11 @@
   }
  ],
  "grid_page_length": 50,
+ "hide_toolbar": 1,
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-10 15:43:35.111883",
+ "modified": "2026-12-16 15:30:58.141099",
  "modified_by": "Administrator",
  "module": "eSeller Suite",
  "name": "Amazon Settlement Converter",

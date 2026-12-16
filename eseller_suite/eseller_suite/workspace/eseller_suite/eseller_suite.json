@@ -64,55 +64,6 @@
   {
    "hidden": 0,
    "is_query_report": 0,
-   "label": "Tools",
-   "link_count": 4,
-   "link_type": "DocType",
-   "onboard": 0,
-   "type": "Card Break"
-  },
-  {
-   "hidden": 0,
-   "is_query_report": 0,
-   "label": "Amazon STN Entry",
-   "link_count": 0,
-   "link_to": "Amazon STN Entry",
-   "link_type": "DocType",
-   "onboard": 0,
-   "type": "Link"
-  },
-  {
-   "hidden": 0,
-   "is_query_report": 0,
-   "label": "Amazon Payment Entry",
-   "link_count": 0,
-   "link_to": "Amazon Payment Entry",
-   "link_type": "DocType",
-   "onboard": 0,
-   "type": "Link"
-  },
-  {
-   "hidden": 0,
-   "is_query_report": 0,
-   "label": "AFN Order Shipment Entry",
-   "link_count": 0,
-   "link_to": "AFN Order Shipment Entry",
-   "link_type": "DocType",
-   "onboard": 0,
-   "type": "Link"
-  },
-  {
-   "hidden": 0,
-   "is_query_report": 0,
-   "label": "Flipkart Payment Extractor",
-   "link_count": 0,
-   "link_to": "Flipkart Payment Extractor",
-   "link_type": "DocType",
-   "onboard": 0,
-   "type": "Link"
-  },
-  {
-   "hidden": 0,
-   "is_query_report": 0,
    "label": "Reports",
    "link_count": 5,
    "link_type": "DocType",
@@ -210,13 +161,12 @@
   },
   {
    "hidden": 0,
-   "is_query_report": 0,
+   "is_query_report": 1,
    "label": "Missing AFN Shipment Logs",
    "link_count": 0,
    "link_to": "Missing AFN Shipment Logs",
    "link_type": "Report",
    "onboard": 0,
-   "report_ref_doctype": "Sales Order",
    "type": "Link"
   },
   {
@@ -248,9 +198,68 @@
    "link_type": "Report",
    "onboard": 0,
    "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Tools",
+   "link_count": 5,
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Card Break"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Amazon STN Entry",
+   "link_count": 0,
+   "link_to": "Amazon STN Entry",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Amazon Payment Entry",
+   "link_count": 0,
+   "link_to": "Amazon Payment Entry",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "AFN Order Shipment Entry",
+   "link_count": 0,
+   "link_to": "AFN Order Shipment Entry",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Flipkart Payment Extractor",
+   "link_count": 0,
+   "link_to": "Flipkart Payment Extractor",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Amazon Settlement Converter",
+   "link_count": 0,
+   "link_to": "Amazon Settlement Converter",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
   }
  ],
- "modified": "2026-08-31 15:53:09.300532",
+ "modified": "2026-12-16 15:20:02.931736",
  "modified_by": "Administrator",
  "module": "eSeller Suite",
  "name": "eSeller Suite",
