@@ -6,6 +6,7 @@
  "doctype": "DocType",
  "engine": "InnoDB",
  "field_order": [
+  "payment_file_txtxml",
   "payment_file",
   "mode_of_payment",
   "in_progress",
@@ -25,7 +26,7 @@
    "fieldname": "payment_file",
    "fieldtype": "Attach",
    "in_list_view": 1,
-   "label": "Payment File",
+   "label": "Payment File (CSV)",
    "read_only_depends_on": "started",
    "reqd": 1
   },
@@ -115,6 +116,12 @@
    "fieldname": "reset_progress",
    "fieldtype": "Button",
    "label": "Reset Progress"
+  },
+  {
+   "fieldname": "payment_file_txtxml",
+   "fieldtype": "Attach",
+   "label": "Payment File (.txt/.xml)",
+   "read_only": 1
   }
  ],
  "grid_page_length": 50,
@@ -126,7 +133,7 @@
    "link_fieldname": "cheque_no"
   }
  ],
- "modified": "2026-12-03 10:00:00.000000",
+ "modified": "2026-12-10 16:47:52.933202",
  "modified_by": "Administrator",
  "module": "eSeller Suite",
  "name": "Amazon Payment Entry",
