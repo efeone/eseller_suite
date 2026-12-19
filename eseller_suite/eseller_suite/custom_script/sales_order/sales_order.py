@@ -394,13 +394,43 @@ def get_account_head(current_acc, company):
 	new_account = re.sub(r"-[^-]*$", f"- {company_abr}", current_acc)
 	if frappe.db.exists('Account', new_account):
 		return new_account
-	current_acc_parent = frappe.db.get_value('Account', current_acc, 'parent_account')
+	source = frappe.db.get_value(
+		'Account',
+		current_acc,
+		['parent_account', 'is_group', 'account_type', 'account_currency', 'tax_rate'],
+		as_dict=1
+	)
+	if not source:
+		frappe.throw(_('Account {0} does not exist').format(current_acc))
 	new_account_doc = frappe.new_doc("Account")
 	new_account_doc.account_name = current_acc.rsplit("-", 1)[0].strip()
 	new_account_doc.company = company
-	new_account_doc.parent_account = get_account_head(current_acc_parent, company)
+	# a group in the source chain has to stay a group here, else the account built
+	# under it is rejected with "Parent account ... can not be a ledger"
+	new_account_doc.is_group = source.is_group
+	new_account_doc.account_type = source.account_type
+	new_account_doc.account_currency = source.account_currency
+	new_account_doc.tax_rate = source.tax_rate
+	new_account_doc.parent_account = get_parent_account_head(source.parent_account, company)
 	new_account_doc.insert(ignore_permissions=True)
 	return new_account_doc.name
+
+def get_parent_account_head(current_acc, company):
+	'''
+		Get a group account in company to hold the mirror of current_acc.
+		Climbs the source chain when the mirrored name is already a ledger here.
+	'''
+	company_abr = frappe.db.get_value('Company', company, 'abbr')
+	new_account = re.sub(r"-[^-]*$", f"- {company_abr}", current_acc)
+	existing = frappe.db.get_value('Account', new_account, ['name', 'is_group'], as_dict=1)
+	if not existing:
+		return get_account_head(current_acc, company)
+	if existing.is_group:
+		return existing.name
+	parent_account = frappe.db.get_value('Account', current_acc, 'parent_account')
+	if not parent_account:
+		frappe.throw(_('No group account in {0} can hold {1}').format(company, new_account))
+	return get_parent_account_head(parent_account, company)
 
 @frappe.whitelist()
 def make_sales_invoice(source_name, target_doc=None, ignore_permissions=False):
