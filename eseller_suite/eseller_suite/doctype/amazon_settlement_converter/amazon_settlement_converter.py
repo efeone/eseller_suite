@@ -78,7 +78,8 @@ class AmazonSettlementConverter(Document):
             )
         else:
             frappe.msgprint(
-                _("Converted {0} rows, but totals do not match. Please review.").format(info["rows"]),
+                _("Converted {0} rows, but totals do not match. Rows total: {1}, Amazon total: {2}.")
+                .format(info["rows"], info["sum_of_rows"], info["amazon_total"]),
                 indicator="orange", alert=True,
             )
 
@@ -331,34 +332,30 @@ def parse_xml(path, res):
 
     for order in sr.findall("Order"):
         oid = order.findtext("AmazonOrderID") or "---"
-        ful = order.find("Fulfillment")
-        if ful is None:
-            continue
-        dt = parse_dt(ful.findtext("PostedDate"))
-        for item in ful.findall("Item"):
-            key = ("Order Payment", oid, item.findtext("AmazonOrderItemCode"), "")
-            b = res.bucket(key, "Order Payment", oid, item.findtext("SKU") or "", dt)
-            for kind, name, amt in (amounts(item, "ItemPrice", "Component", "price")
-                                    + amounts(item, "ItemFees", "Fee", "fee")):
-                b.add(kind, name, amt)
-            for p in item.findall("Promotion"):
-                b.add("promo", p.findtext("Type"), D(p.findtext("Amount")))
+        for ful in order.findall("Fulfillment"):
+            dt = parse_dt(ful.findtext("PostedDate"))
+            for item in ful.findall("Item"):
+                key = ("Order Payment", oid, item.findtext("AmazonOrderItemCode"), "")
+                b = res.bucket(key, "Order Payment", oid, item.findtext("SKU") or "", dt)
+                for kind, name, amt in (amounts(item, "ItemPrice", "Component", "price")
+                                        + amounts(item, "ItemFees", "Fee", "fee")):
+                    b.add(kind, name, amt)
+                for p in item.findall("Promotion"):
+                    b.add("promo", p.findtext("Type"), D(p.findtext("Amount")))
 
     for ref in sr.findall("Refund"):
         oid = ref.findtext("AmazonOrderID") or "---"
-        ful = ref.find("Fulfillment")
-        if ful is None:
-            continue
-        dt = parse_dt(ful.findtext("PostedDate"))
-        for item in ful.findall("AdjustedItem"):
-            key = ("Refund", oid, item.findtext("AmazonOrderItemCode"),
-                   item.findtext("MerchantAdjustmentItemID") or ref.findtext("AdjustmentID"))
-            b = res.bucket(key, "Refund", oid, item.findtext("SKU") or "", dt)
-            for kind, name, amt in (amounts(item, "ItemPriceAdjustments", "Component", "price")
-                                    + amounts(item, "ItemFeeAdjustments", "Fee", "fee")):
-                b.add(kind, name, amt)
-            for p in item.findall("PromotionAdjustment"):
-                b.add("promo", p.findtext("Type"), D(p.findtext("Amount")))
+        for ful in ref.findall("Fulfillment"):
+            dt = parse_dt(ful.findtext("PostedDate"))
+            for item in ful.findall("AdjustedItem"):
+                key = ("Refund", oid, item.findtext("AmazonOrderItemCode"),
+                       item.findtext("MerchantAdjustmentItemID") or ref.findtext("AdjustmentID"))
+                b = res.bucket(key, "Refund", oid, item.findtext("SKU") or "", dt)
+                for kind, name, amt in (amounts(item, "ItemPriceAdjustments", "Component", "price")
+                                        + amounts(item, "ItemFeeAdjustments", "Fee", "fee")):
+                    b.add(kind, name, amt)
+                for p in item.findall("PromotionAdjustment"):
+                    b.add("promo", p.findtext("Type"), D(p.findtext("Amount")))
 
     for ot in sr.findall("OtherTransaction"):
         raw_type = (ot.findtext("TransactionType") or "").strip()
@@ -382,6 +379,9 @@ def parse_xml(path, res):
                 b.add("misc", raw_type, D(a.text))
             for a in ot.findall("Charge/Amount"):
                 b.add("misc", raw_type, D(a.text))
+        # Fee reversals and their tax come as <Fee><Amount> and <Tax><Amount>
+        for a in ot.findall("Fee/Amount") + ot.findall("Tax/Amount"):
+            b.add("fee", raw_type, D(a.text))
 
 def detect_and_parse(path, res):
     ext = os.path.splitext(path)[1].lower()
