@@ -149,11 +149,11 @@ class SalesOrderOverride(SalesOrder):
 			"Unfulfillable",
 		]
 
-		order_status_valid = self.amazon_order_status in order_statuses
+		order_status_valid = self.amazon_order_status in order_statuses or self.get("ignore_order_status")
 
 		# Check if taxes are set for the order
 		# If the order is a replacement order, taxes are already handled via jv
-		has_taxes = len(self.taxes) > 0 if not self.replaced_order_id else True
+		has_taxes = len(self.taxes) > 0 if not (self.replaced_order_id or self.get("ignore_order_status")) else True
 
 		transfer_flag = True
 		if self.temporary_stock_tranfer_id:
@@ -162,7 +162,7 @@ class SalesOrderOverride(SalesOrder):
 				"docstatus": 1
 			})
 		fc_data_exists = True
-		if self.fulfillment_channel == "AFN" and not self.ignore_fc_changes:
+		if self.fulfillment_channel == "AFN" and not self.ignore_fc_changes and not self.get("ignore_order_status"):
 			fc_data_exists = True if self.fc_location else False
 
 		if not (order_status_valid and has_taxes and transfer_flag and fc_data_exists):

@@ -47,17 +47,29 @@ eseller_suite.patch_switch_doc = function () {
 };
 
 eseller_suite.patch_switch_doc();
-
 frappe.ui.form.on('Sales Order', {
 	refresh(frm) {
 		if (frm.doc.amazon_order_id) {
-			frm.disable_form();
+			frm.fields.forEach(field => {
+				if (field.df.fieldname !== 'ignore_order_status') {
+					frm.set_df_property(field.df.fieldname, 'read_only', 1);
+				}
+			});
 			frm.disable_save();
+			if (frm.doc.docstatus === 0 && frm.doc.ignore_order_status) {
+				frm.page.set_primary_action(__('Submit'), () => frm.savesubmit());
+			}
 			if (!frappe.user.has_role('System Manager')) {
 				$('.custom-actions').hide()
 			}
 		}
 		handle_multi_company_btn(frm);
+	},
+	ignore_order_status(frm) {
+		if (frm.doc.amazon_order_id) {
+			frm.enable_save();
+			frm.save(frm.doc.docstatus === 1 ? 'Update' : 'Save');
+		}
 	}
 });
 

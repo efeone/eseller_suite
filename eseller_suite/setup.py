@@ -244,6 +244,15 @@ def get_sales_order_custom_fields():
 				"no_copy": 1,
 				"hidden": 1,
 			},
+			{
+				"fieldname": "ignore_order_status",
+				"fieldtype": "Check",
+				"label": "Ignore Order Status",
+				"insert_after": "ignore_fc_changes",
+				"description": "Enabling this will ignore Amazon Order Status for Sales Order Submission",
+				"depends_on": "eval:doc.amazon_order_status == 'Pending'",
+				"no_copy": 1,
+			},
 		],
 		"Sales Order Item": [
 			{
